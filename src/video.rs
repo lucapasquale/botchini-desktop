@@ -14,6 +14,7 @@ use openh264::{OpenH264API, Timestamp};
 
 use crate::image::I420;
 use crate::publisher::Msg;
+use crate::quality::bitrate_kbps;
 use crate::BoxErr;
 
 /// Seconds between unprompted keyframes. The server asks for one whenever a viewer needs it.
@@ -28,7 +29,7 @@ pub trait VideoSource: Send {
 #[derive(Clone, Copy)]
 pub struct VideoConfig {
     pub fps: u32,
-    pub bitrate_kbps: u32,
+    pub bitrate_kbps: Option<u32>,
     /// Try the experimental Media Foundation encoder first (Windows).
     pub media_foundation: bool,
 }
@@ -93,13 +94,14 @@ enum VideoEncoder {
 
 impl VideoEncoder {
     fn new(width: usize, height: usize, config: VideoConfig) -> Result<Self, BoxErr> {
+        let bitrate_kbps = config.bitrate_kbps.unwrap_or_else(|| bitrate_kbps(width, height, config.fps));
         #[cfg(windows)]
         if config.media_foundation {
             match crate::mf::MfEncoder::new(
                 width as u32,
                 height as u32,
                 config.fps,
-                config.bitrate_kbps * 1000,
+                bitrate_kbps * 1000,
             ) {
                 Ok(encoder) => {
                     crate::log_info!("video encoder: {} {width}x{height}", encoder.name());
@@ -108,8 +110,8 @@ impl VideoEncoder {
                 Err(e) => crate::log_warn!("Media Foundation encoder unavailable ({e}), using openh264"),
             }
         }
-        crate::log_info!("video encoder: openh264 {width}x{height}@{}", config.fps);
-        Ok(Self::Software(Software::new(config)?))
+        crate::log_info!("video encoder: openh264 {width}x{height}@{} at {bitrate_kbps} kbps", config.fps);
+        Ok(Self::Software(Software::new(config.fps, bitrate_kbps)?))
     }
 
     fn encode(&mut self, image: &I420, pts: Duration, force_key: bool) -> Result<Vec<AccessUnit>, BoxErr> {
@@ -124,16 +126,16 @@ impl VideoEncoder {
 struct Software(Encoder);
 
 impl Software {
-    fn new(config: VideoConfig) -> Result<Self, BoxErr> {
+    fn new(fps: u32, bitrate_kbps: u32) -> Result<Self, BoxErr> {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
         let encoder_config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(config.bitrate_kbps * 1000))
-            .max_frame_rate(FrameRate::from_hz(config.fps as f32))
+            .bitrate(BitRate::from_bps(bitrate_kbps * 1000))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Bitrate)
             // The encoder can only hold the bitrate if it may drop a frame under heavy motion
             .skip_frames(true)
             .usage_type(UsageType::CameraVideoRealTime)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(config.fps * KEYFRAME_SECS))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps * KEYFRAME_SECS))
             .num_threads(threads as u16)
             .vui(VuiConfig::bt601());
         Ok(Self(Encoder::with_api_config(OpenH264API::from_source(), encoder_config)?))
@@ -157,7 +159,7 @@ mod tests {
     use super::*;
 
     fn config() -> VideoConfig {
-        VideoConfig { fps: 30, bitrate_kbps: 2000, media_foundation: false }
+        VideoConfig { fps: 30, bitrate_kbps: Some(2000), media_foundation: false }
     }
 
     #[test]

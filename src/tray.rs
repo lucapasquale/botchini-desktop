@@ -112,22 +112,39 @@ pub struct MenuIds {
     pub open: usize,
     pub stop: usize,
     pub startup: usize,
+    pub update: usize,
     pub logout: usize,
     pub quit: usize,
 }
 
-pub fn show_menu(window: HWND, ids: &MenuIds, streaming: bool, logged_in: bool) -> windows::core::Result<()> {
+#[derive(Default)]
+pub struct MenuState {
+    pub streaming: bool,
+    pub logged_in: bool,
+    pub updates: bool,
+    pub checking: bool,
+}
+
+pub fn show_menu(window: HWND, ids: &MenuIds, state: &MenuState) -> windows::core::Result<()> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let checked = if starts_with_windows() { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(menu, MF_STRING, ids.open, w!("Open"))?;
-        if streaming {
+        if state.streaming {
             AppendMenuW(menu, MF_STRING, ids.stop, w!("Stop streaming"))?;
         }
         AppendMenuW(menu, MF_STRING | checked, ids.startup, w!("Start with Windows"))?;
+        if state.updates {
+            let (enabled, label) = if state.checking {
+                (MF_GRAYED, w!("Checking for updates…"))
+            } else {
+                (MF_ENABLED, w!("Check for updates"))
+            };
+            AppendMenuW(menu, MF_STRING | enabled, ids.update, label)?;
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        if logged_in {
-            let enabled = if streaming { MF_GRAYED } else { MF_ENABLED };
+        if state.logged_in {
+            let enabled = if state.streaming { MF_GRAYED } else { MF_ENABLED };
             AppendMenuW(menu, MF_STRING | enabled, ids.logout, w!("Log out"))?;
         }
         AppendMenuW(menu, MF_STRING, ids.quit, w!("Quit"))?;

@@ -67,20 +67,43 @@ fn scale_bgra(src: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> Vec<u8> {
             })
             .collect()
     };
-    let xs = positions(w, dw);
+    let (xs, ys) = (positions(w, dw), positions(h, dh));
     let mut out = vec![0u8; dw * dh * 4];
-    for ((y0, y1, fy), row) in positions(h, dh).into_iter().zip(out.chunks_exact_mut(dw * 4)) {
-        let top = &src[y0 * w * 4..(y0 + 1) * w * 4];
-        let bottom = &src[y1 * w * 4..(y1 + 1) * w * 4];
-        for (&(x0, x1, fx), px) in xs.iter().zip(row.chunks_exact_mut(4)) {
-            for c in 0..3 {
-                let t = top[x0 * 4 + c] as u32 * (256 - fx) + top[x1 * 4 + c] as u32 * fx;
-                let b = bottom[x0 * 4 + c] as u32 * (256 - fx) + bottom[x1 * 4 + c] as u32 * fx;
-                px[c] = ((t * (256 - fy) + b * fy + 32768) >> 16) as u8;
+    let band = dh.div_ceil(threads());
+    in_parallel(ys.chunks(band).zip(out.chunks_mut(band * dw * 4)), |(ys, out)| {
+        let mut mixed = vec![0u16; w * 4];
+        for (&(y0, y1, fy), row) in ys.iter().zip(out.chunks_exact_mut(dw * 4)) {
+            let top = &src[y0 * w * 4..(y0 + 1) * w * 4];
+            let bottom = &src[y1 * w * 4..(y1 + 1) * w * 4];
+            for ((mixed, &t), &b) in mixed.iter_mut().zip(top).zip(bottom) {
+                *mixed = t as u16 * (256 - fy) as u16 + b as u16 * fy as u16;
+            }
+            for (&(x0, x1, fx), px) in xs.iter().zip(row.chunks_exact_mut(4)) {
+                let left: &[u16; 4] = mixed[x0 * 4..][..4].try_into().unwrap();
+                let right: &[u16; 4] = mixed[x1 * 4..][..4].try_into().unwrap();
+                for c in 0..4 {
+                    px[c] = ((left[c] as u32 * (256 - fx) + right[c] as u32 * fx + 32768) >> 16) as u8;
+                }
             }
         }
-    }
+    });
     out
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4)
+}
+
+fn in_parallel<T: Send>(bands: impl Iterator<Item = T>, work: impl Fn(T) + Sync) {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let mut bands = bands;
+        let first = bands.next();
+        for band in bands {
+            scope.spawn(move || work(band));
+        }
+        first.into_iter().for_each(work);
+    });
 }
 
 /// Converts `w`x`h` pixels (both even) to I420 at the even offset (`x0`, `y0`) of `out`.
@@ -88,10 +111,29 @@ fn convert(bgra: &[u8], stride: usize, out: &mut I420, x0: usize, y0: usize, w: 
     let ow = out.width;
     let (y_plane, uv) = out.data.split_at_mut(ow * out.height);
     let (u_plane, v_plane) = uv.split_at_mut(ow * out.height / 4);
+    let band = (h / 2).div_ceil(threads());
+    let bands = y_plane[y0 * ow..(y0 + h) * ow]
+        .chunks_mut(2 * band * ow)
+        .zip(u_plane[y0 / 2 * (ow / 2)..].chunks_mut(band * (ow / 2)))
+        .zip(v_plane[y0 / 2 * (ow / 2)..].chunks_mut(band * (ow / 2)))
+        .zip(bgra.chunks(2 * band * stride));
+    in_parallel(bands, |(((y_plane, u_plane), v_plane), bgra)| {
+        convert_band(bgra, stride, (y_plane, u_plane, v_plane), ow, x0, w);
+    });
+}
 
+fn convert_band(
+    bgra: &[u8],
+    stride: usize,
+    (y_plane, u_plane, v_plane): (&mut [u8], &mut [u8], &mut [u8]),
+    ow: usize,
+    x0: usize,
+    w: usize,
+) {
+    let h = y_plane.len() / ow;
     for y in 0..h {
         let src = &bgra[y * stride..y * stride + w * 4];
-        let dst = &mut y_plane[(y0 + y) * ow + x0..][..w];
+        let dst = &mut y_plane[y * ow + x0..][..w];
         for (d, p) in dst.iter_mut().zip(src.chunks_exact(4)) {
             let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
             *d = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
@@ -100,7 +142,7 @@ fn convert(bgra: &[u8], stride: usize, out: &mut I420, x0: usize, y0: usize, w: 
     for y in 0..h / 2 {
         let top = &bgra[2 * y * stride..][..w * 4];
         let bottom = &bgra[(2 * y + 1) * stride..][..w * 4];
-        let start = (y0 / 2 + y) * (ow / 2) + x0 / 2;
+        let start = y * (ow / 2) + x0 / 2;
         let us = &mut u_plane[start..][..w / 2];
         let vs = &mut v_plane[start..][..w / 2];
         for (((u, v), t), b2) in us

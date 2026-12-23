@@ -8,20 +8,23 @@ portable `.exe`.
 
 1. Open `botchini-desktop.exe`, press **Log in with Discord** and pick your server in the
    browser. To switch servers, right-click the tray icon, **Log out**, and log in again.
-2. Pick a window from the previews and press **Start streaming**.
+2. Pick a window from the previews, a resolution (720p, 1080p or source) and a frame rate
+   (15, 30 or 60 fps), and press **Start streaming**. It starts at 1080p and 60 fps, and
+   remembers your choice in `settings.json` next to the app.
 3. The stream ends when you press **Stop streaming**, quit the app, or close the
    shared window.
 
 When the server restarts, the app reconnects by itself for up to two minutes.
 
 The app stays in the tray: click its icon to open the window, right-click it to stop the
-stream, start with Windows, log out or quit. Windows puts new icons behind the `^` arrow, drag it to
+stream, start with Windows, check for updates, log out or quit. Windows puts new icons behind the `^` arrow, drag it to
 the taskbar to keep it visible.
 
 The login is kept in `stream-key.txt` next to the app, and logging out deletes it.
 
 The app updates itself from the latest GitHub release when it opens and every 6 hours, and
-restarts into the tray once its window is closed and no stream or login is running. The
+restarts into the tray once its window is closed and no stream or login is running. To
+update right away, right-click the tray icon, **Check for updates**. The
 previous version is kept as `botchini-desktop.old.exe`. Pass `--update-url off` to disable
 it.
 
@@ -32,7 +35,7 @@ It also works from a terminal, where every option is listed by `--help`:
 
 ```powershell
 .\botchini-desktop.exe --list-windows
-.\botchini-desktop.exe --window "Minecraft"
+.\botchini-desktop.exe --window "Minecraft" --resolution source --fps 30
 .\botchini-desktop.exe --tray   # start without opening the window
 .\botchini-desktop.exe --pattern --duration-secs 30   # test picture and beep
 ```
@@ -41,15 +44,16 @@ It also works from a terminal, where every option is listed by `--help`:
 
 Pick the client or the game: the stream moves to the game when a match opens and back to the
 client when it ends, sound included. If neither is open for a minute, the stream ends. Set
-the game's window mode to **Borderless**.
+the game's window mode to **Borderless**. With **Source**, the stream has the monitor's
+resolution.
 
 ## Limits
 
 - Windows 10 2004 or newer. The yellow capture border can only be hidden on Windows 11.
 - Exclusive fullscreen games can't be captured, use borderless. A minimized window
   freezes on its last picture.
-- The video is up to 1080p at 30 fps (`--fps 60` is available), encoded on the CPU. The
-  resolution is set when the stream starts, and resizing the window letterboxes it.
+- The video is encoded on the CPU, so a slow one may not reach 60 fps. Source is up to 4K.
+  The resolution is set when the stream starts, and resizing the window letterboxes it.
 - File Explorer windows are shared without sound: apps opened from the desktop belong
   to Explorer's process tree, so its audio would include Discord.
 
@@ -72,6 +76,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `tray.rs` | Tray icon and menu, single instance, start with Windows |
 | `update.rs` | Self-update |
 | `session.rs` | Starts and stops the threads of one stream |
+| `quality.rs` | Resolution, frame rate and bitrate |
 | `league.rs` | Follows League from the client to the game and back |
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |

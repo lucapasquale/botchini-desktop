@@ -25,6 +25,8 @@ pub struct Config {
     pub stream_key: String,
     pub stun: Vec<String>,
     pub video: VideoConfig,
+    #[cfg(windows)]
+    pub resolution: crate::quality::Resolution,
     /// Stops by itself after this long.
     pub duration: Option<Duration>,
 }
@@ -65,7 +67,7 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     let video_source: Box<dyn VideoSource> = match &source {
         &Source::Pattern { width, height } => Box::new(Pattern { width, height }),
         #[cfg(windows)]
-        Source::Window(window) => capture_window(window, session, &audio_pid)?,
+        Source::Window(window) => capture_window(window, &config, session, &audio_pid)?,
     };
 
     let video = {
@@ -123,19 +125,22 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
 #[cfg(windows)]
 fn capture_window(
     window: &crate::window::WindowInfo,
+    config: &Config,
     session: &Arc<Session>,
     audio_pid: &Arc<AtomicU32>,
 ) -> Result<Box<dyn VideoSource>, BoxErr> {
-    use crate::capture::{list_windows, WindowCapture, MAX_HEIGHT, MAX_WIDTH};
+    use crate::capture::{list_windows, monitor_size, Size, WindowCapture};
 
+    let (fps, limit) = (config.video.fps, config.resolution.limit());
     if !crate::league::is_league(window) {
-        return Ok(Box::new(WindowCapture::start(window, None)?));
+        return Ok(Box::new(WindowCapture::start(window, Size::UpTo(limit.0, limit.1), fps)?));
     }
     let (session, audio_pid) = (session.clone(), audio_pid.clone());
+    let (width, height) = config.resolution.canvas(monitor_size(window).unwrap_or((1920, 1080)));
     Ok(Box::new(crate::league::LeagueCapture::start(
         window,
         Box::new(list_windows),
-        Box::new(|window| Ok(Box::new(WindowCapture::start(window, Some((MAX_WIDTH, MAX_HEIGHT)))?))),
+        Box::new(move |window| Ok(Box::new(WindowCapture::start(window, Size::Exactly(width, height), fps)?))),
         Box::new(move |window| {
             audio_pid.store(window.pid, Ordering::Relaxed);
             *session.title.lock().unwrap() = Some(window.title.clone());

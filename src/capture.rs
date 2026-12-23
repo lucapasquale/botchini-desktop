@@ -4,9 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -30,11 +34,32 @@ use crate::video::VideoSource;
 use crate::window::WindowInfo;
 use crate::BoxErr;
 
-pub const MAX_WIDTH: usize = 1920;
-pub const MAX_HEIGHT: usize = 1080;
 /// Copying a frame off the GPU is expensive, so the extra ones of a high refresh rate
 /// monitor are skipped. Low enough to keep every frame at 60 Hz.
 const MIN_FRAME_GAP: Duration = Duration::from_millis(12);
+
+fn frame_gap(fps: u32) -> Duration {
+    Duration::from_millis(360 / fps.max(1) as u64).max(MIN_FRAME_GAP)
+}
+
+#[derive(Clone, Copy)]
+pub enum Size {
+    UpTo(usize, usize),
+    Exactly(usize, usize),
+}
+
+pub fn monitor_size(window: &WindowInfo) -> Option<(usize, usize)> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromWindow(HWND(window.hwnd as *mut _), MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, (&raw mut info).cast()).ok().ok()?;
+        EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).ok().ok()?;
+    }
+    (mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0)
+        .then_some((mode.dmPelsWidth as usize, mode.dmPelsHeight as usize))
+}
 
 /// Windows that can be shared, the same ones the user sees in Alt+Tab.
 pub fn list_windows() -> Vec<WindowInfo> {
@@ -146,23 +171,24 @@ struct Picture {
 struct Shared {
     picture: Arc<Mutex<Picture>>,
     closed: Arc<AtomicBool>,
+    gap: Duration,
 }
 
 pub struct WindowCapture {
     shared: Shared,
     control: Option<CaptureControl<Handler, BoxErr>>,
     picture: Picture,
-    size: Option<(usize, usize)>,
+    size: Size,
 }
 
 impl WindowCapture {
-    pub fn start(window: &WindowInfo, size: Option<(usize, usize)>) -> Result<Self, BoxErr> {
+    pub fn start(window: &WindowInfo, size: Size, fps: u32) -> Result<Self, BoxErr> {
         // Hiding the yellow border needs Windows 11, and asking for it before that is an error
         let border = match GraphicsCaptureApi::is_border_settings_supported() {
             Ok(true) => DrawBorderSettings::WithoutBorder,
             _ => DrawBorderSettings::Default,
         };
-        let shared = Shared::default();
+        let shared = Shared { gap: frame_gap(fps), ..Default::default() };
         let settings = Settings::new(
             Window::from_raw_hwnd(window.hwnd as *mut _),
             CursorCaptureSettings::Default,
@@ -196,7 +222,10 @@ impl VideoSource for WindowCapture {
         }
         let Picture { bgra, width, height, .. } = &self.picture;
         let image = image.get_or_insert_with(|| {
-            let (w, h) = self.size.unwrap_or_else(|| fit(*width, *height, MAX_WIDTH, MAX_HEIGHT));
+            let (w, h) = match self.size {
+                Size::UpTo(max_w, max_h) => fit(*width, *height, max_w, max_h),
+                Size::Exactly(w, h) => (w, h),
+            };
             I420::black(w, h)
         });
         draw_bgra(bgra, *width, *height, image);
@@ -226,7 +255,7 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<(), BoxErr> {
-        if self.last.is_some_and(|at| at.elapsed() < MIN_FRAME_GAP) {
+        if self.last.is_some_and(|at| at.elapsed() < self.shared.gap) {
             return Ok(());
         }
         self.last = Some(Instant::now());

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,15 +10,17 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::{ShellExecuteW, NINF_KEY, NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::list_windows;
 use crate::login::{self, Login};
+use crate::quality::{Quality, Resolution, FRAME_RATES};
 use crate::session::{self, Config, Session, Source};
 use crate::theme::{self, px, Kind};
-use crate::tray::{self, Instance, MenuIds, Tray};
+use crate::tray::{self, Instance, MenuIds, MenuState, Tray};
 use crate::update::{self, Update};
 use crate::whip::KEY_REFUSED;
 use crate::{picker, BoxErr};
@@ -26,14 +29,21 @@ const ID_START: usize = IDOK.0 as usize;
 const ID_LIST: usize = 5;
 const ID_REFRESH: usize = 3;
 const ID_LOGIN: usize = 4;
-const MENU: MenuIds = MenuIds { open: 10, stop: 11, startup: 12, quit: 13, logout: 14 };
+const ID_RESOLUTION: usize = 20;
+const ID_FPS: usize = 30;
+const RESOLUTIONS: [(Resolution, PCWSTR); 3] =
+    [(Resolution::P720, w!("720p")), (Resolution::P1080, w!("1080p")), (Resolution::Source, w!("Source"))];
+const FPS_LABELS: [PCWSTR; 3] = [w!("15 fps"), w!("30 fps"), w!("60 fps")];
+const MENU: MenuIds = MenuIds { open: 10, stop: 11, startup: 12, quit: 13, logout: 14, update: 15 };
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const ESCAPE: usize = IDCANCEL.0 as usize;
 const REOPEN_DELAY: Duration = Duration::from_millis(300);
 /// Posted by the session thread when it ends.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
 const WM_LOGIN_ENDED: u32 = WM_APP + 3;
-const WM_UPDATED: u32 = WM_APP + 2;
+const WM_UPDATE_CHECKED: u32 = WM_APP + 2;
+const WM_USER_NAME: u32 = WM_APP + 4;
+const NAME_RETRY: Duration = Duration::from_secs(30);
 const PICK_A_WINDOW: &str = "Pick a window and start streaming.";
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -45,18 +55,31 @@ struct Ui {
     list: HWND,
     start: HWND,
     status: HWND,
+    user: HWND,
+    choices: Vec<HWND>,
     main_view: Vec<HWND>,
+    quality: Quality,
     key: Option<String>,
-    config: Box<dyn Fn(String) -> Config>,
+    config: Box<dyn Fn(String, Quality) -> Config>,
     whip_url: String,
     running: Option<Running>,
     logging_in: Option<LoggingIn>,
     tray: Tray,
     instance: Option<Instance>,
     update: Option<Update>,
+    updates: Option<Sender<()>>,
+    checking: bool,
+    announce: bool,
     hidden_at: Option<Instant>,
     /// Quitting was asked for while streaming: the app exits once the session is over.
     closing: bool,
+}
+
+type UpdateCheck = Result<Option<Update>, String>;
+
+struct UserName {
+    key: String,
+    name: String,
 }
 
 struct LoggingIn {
@@ -82,7 +105,8 @@ pub fn run(
     whip_url: String,
     update_url: String,
     start_hidden: bool,
-    config: Box<dyn Fn(String) -> Config>,
+    quality: Quality,
+    config: Box<dyn Fn(String, Quality) -> Config>,
 ) -> Result<(), BoxErr> {
     let Some(single_instance) = Instance::acquire()? else {
         if !start_hidden {
@@ -107,7 +131,7 @@ pub fn run(
 
         picker::register()?;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(530) };
+        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(570) };
         AdjustWindowRectEx(&mut rect, style, false, WS_EX_TOOLWINDOW)?;
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -135,6 +159,7 @@ pub fn run(
             windows::core::Result::Ok(hwnd)
         };
         let (text, strong, title) = theme::with(|theme| (theme.text, theme.strong, theme.title));
+        let small = theme::with(|theme| theme.small);
         let tab = WS_TABSTOP.0;
         let (button, label) = (w!("BUTTON"), w!("STATIC"));
 
@@ -145,33 +170,58 @@ pub fn run(
         SendMessageW(logo, STM_SETICON, Some(WPARAM(tray::logo(px(28))?.0 as usize)), None);
         let brand = control(label, w!("BOTCHINI"), SS_CENTERIMAGE_STYLE, (54, 14, 200, 28), 0, title)?;
         let refresh = control(button, w!("Refresh"), tab, (414, 13, 90, 30), ID_REFRESH, strong)?;
-        let list = control(picker::CLASS, w!("Windows"), tab, (16, 58, 488, 350), ID_LIST, text)?;
-        let start = control(button, w!("Start streaming"), tab | BS_DEFPUSHBUTTON as u32, (16, 420, 488, 42), ID_START, strong)?;
-        let status = control(label, w!(""), SS_NOPREFIX_STYLE, (16, 474, 488, 44), 0, text)?;
+        let list = control(picker::CLASS, w!("Windows"), tab, (16, 58, 488, 336), ID_LIST, text)?;
+        let radio = |label: PCWSTR, column: i32, first: bool, id: usize| {
+            let group = if first { WS_GROUP.0 | tab } else { 0 };
+            let x = 16 + column * 78 + column / 3 * 24;
+            control(button, label, BS_AUTORADIOBUTTON as u32 | BS_PUSHLIKE as u32 | group, (x, 406, 74, 30), id, strong)
+        };
+        let mut choices = vec![];
+        for (i, (resolution, label)) in RESOLUTIONS.into_iter().enumerate() {
+            let choice = radio(label, i as i32, i == 0, ID_RESOLUTION + i)?;
+            check(choice, resolution == quality.resolution);
+            choices.push(choice);
+        }
+        for (i, (fps, label)) in FRAME_RATES.into_iter().zip(FPS_LABELS).enumerate() {
+            let choice = radio(label, 3 + i as i32, i == 0, ID_FPS + i)?;
+            check(choice, fps == quality.fps);
+            choices.push(choice);
+        }
+        let start = control(button, w!("Start streaming"), tab | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32, (16, 448, 488, 42), ID_START, strong)?;
+        let status = control(label, w!(""), SS_NOPREFIX_STYLE, (16, 500, 488, 40), 0, text)?;
+        let user = control(label, w!(""), SS_NOPREFIX_STYLE | SS_ENDELLIPSIS_STYLE, (16, 546, 380, 16), 0, small)?;
+        let version = HSTRING::from(concat!("v", env!("CARGO_PKG_VERSION")));
+        let version = control(label, PCWSTR(version.as_ptr()), SS_RIGHT_STYLE, (404, 546, 100, 16), 0, small)?;
+        let _ = ShowWindow(version, SW_SHOW);
 
         theme::set_text_color(brand, theme::BRAND);
         theme::set_button_kind(login, Kind::Primary);
         theme::set_button_kind(refresh, Kind::Secondary);
         theme::set_button_kind(start, Kind::Primary);
+        choices.iter().for_each(|&choice| theme::set_button_kind(choice, Kind::Choice));
+        [user, version].into_iter().for_each(|label| theme::set_text_color(label, theme::MUTED));
 
         let mut ui = Ui {
             window, login, login_status, refresh, list, start, status, whip_url,
-            main_view: vec![logo, brand, refresh, list, start, status],
+            main_view: [&[logo, brand, refresh, list, start, status, user], &choices[..]].concat(), user, choices, quality,
             key: saved_key.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()),
             config, running: None, logging_in: None, tray: Tray::new(window)?,
             instance: Some(single_instance), update: None, hidden_at: None, closing: false,
+            updates: watch_updates(window, update_url), checking: false, announce: false,
         };
         let first_run = ui.key.is_none();
         ui.show_view();
+        ui.fetch_user_name();
         if !start_hidden {
             ui.open();
         }
         if first_run {
             ui.tray.notify("Botchini Desktop is in the tray", "Click its icon to pick a window. Right-click it to quit.");
+        } else if update::should_announce() {
+            ui.tray.notify("Botchini Desktop", concat!("Updated to v", env!("CARGO_PKG_VERSION"), "."));
         }
         UI.with(|cell| *cell.borrow_mut() = Some(ui));
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        install_update(window, update_url);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -192,18 +242,25 @@ pub fn run(
 /// Window titles in the status line are shown as they are, `&` included.
 const SS_NOPREFIX_STYLE: u32 = 0x80;
 const SS_CENTER_STYLE: u32 = 0x1;
+const SS_RIGHT_STYLE: u32 = 0x2;
+const SS_ENDELLIPSIS_STYLE: u32 = 0x4000;
 const SS_CENTERIMAGE_STYLE: u32 = 0x200;
 const SS_ICON_STYLE: u32 = 0x3;
 const SS_REALSIZECONTROL_STYLE: u32 = 0x40;
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == tray::WM_TRAY && lparam.0 as u32 & 0xffff == WM_CONTEXTMENU {
-        let (streaming, logged_in) = UI.with(|cell| {
-            let ui = cell.try_borrow().ok();
-            let ui = ui.as_ref().and_then(|ui| ui.as_ref());
-            (ui.is_some_and(|ui| ui.running.is_some()), ui.is_some_and(|ui| ui.key.is_some()))
+        let state = UI.with(|cell| {
+            let ui = cell.try_borrow().ok()?;
+            let ui = ui.as_ref()?;
+            Some(MenuState {
+                streaming: ui.running.is_some(),
+                logged_in: ui.key.is_some(),
+                updates: ui.updates.is_some(),
+                checking: ui.checking,
+            })
         });
-        if let Err(e) = tray::show_menu(hwnd, &MENU, streaming, logged_in) {
+        if let Err(e) = tray::show_menu(hwnd, &MENU, &state.unwrap_or_default()) {
             crate::log_warn!("could not show the tray menu: {e}");
         }
         return LRESULT(0);
@@ -232,12 +289,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     (id, BN_CLICKED) if id == MENU.open => ui.open(),
                     (id, BN_CLICKED) if id == MENU.stop => ui.stop(),
                     (id, BN_CLICKED) if id == MENU.startup => ui.toggle_startup(),
+                    (id, BN_CLICKED) if id == MENU.update => ui.check_for_updates(),
                     (id, BN_CLICKED) if id == MENU.logout => {
                         ui.log_out();
                         ui.open();
                     }
                     (id, BN_CLICKED) if id == MENU.quit => ui.quit(),
                     (ID_LOGIN, BN_CLICKED) => ui.toggle_login(),
+                    (id, BN_CLICKED) if (ID_RESOLUTION..ID_RESOLUTION + RESOLUTIONS.len()).contains(&id) => {
+                        ui.set_quality(Quality { resolution: RESOLUTIONS[id - ID_RESOLUTION].0, ..ui.quality });
+                    }
+                    (id, BN_CLICKED) if (ID_FPS..ID_FPS + FRAME_RATES.len()).contains(&id) => {
+                        ui.set_quality(Quality { fps: FRAME_RATES[id - ID_FPS], ..ui.quality });
+                    }
                     (ID_LIST, LBN_DBLCLK) if ui.running.is_none() => ui.toggle(),
                     _ => return false,
                 }
@@ -255,8 +319,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 ui.login_ended();
                 true
             }
-            WM_UPDATED => {
-                ui.updated(unsafe { *Box::from_raw(lparam.0 as *mut Update) });
+            WM_UPDATE_CHECKED => {
+                ui.update_checked(unsafe { *Box::from_raw(lparam.0 as *mut UpdateCheck) });
+                true
+            }
+            WM_USER_NAME => {
+                let user = unsafe { *Box::from_raw(lparam.0 as *mut UserName) };
+                if ui.key.as_deref() == Some(user.key.as_str()) {
+                    ui.show_user_name(&user.name);
+                }
                 true
             }
             WM_CLOSE => {
@@ -295,23 +366,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     }
 }
 
-fn install_update(window: HWND, url: String) {
+fn check(choice: HWND, on: bool) {
+    let state = if on { BST_CHECKED } else { BST_UNCHECKED };
+    unsafe { SendMessageW(choice, BM_SETCHECK, Some(WPARAM(state.0 as usize)), None) };
+}
+
+fn watch_updates(window: HWND, url: String) -> Option<Sender<()>> {
     if url == "off" {
-        return;
+        return None;
     }
+    let (ask, asked) = mpsc::channel();
     let notify = window.0 as isize;
     std::thread::spawn(move || loop {
-        match update::install_latest(&url) {
-            Ok(Some(update)) => {
-                let update = LPARAM(Box::into_raw(Box::new(update)) as isize);
-                let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_UPDATED, WPARAM(0), update) };
-                return;
-            }
-            Ok(None) => {}
-            Err(e) => crate::log_warn!("could not update: {e}"),
+        let result: UpdateCheck = update::install_latest(&url).map_err(|e| e.to_string());
+        if let Err(e) = &result {
+            crate::log_warn!("could not update: {e}");
         }
-        std::thread::sleep(update::CHECK_INTERVAL);
+        let updated = matches!(result, Ok(Some(_)));
+        let result = LPARAM(Box::into_raw(Box::new(result)) as isize);
+        let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_UPDATE_CHECKED, WPARAM(0), result) };
+        if updated || asked.recv_timeout(update::CHECK_INTERVAL) == Err(RecvTimeoutError::Disconnected) {
+            return;
+        }
     });
+    Some(ask)
 }
 
 impl Ui {
@@ -361,6 +439,7 @@ impl Ui {
             return;
         }
         self.key = None;
+        self.show_user_name("");
         crate::telemetry::set_key(None);
         self.show_view();
         if let Err(e) = crate::delete_key() {
@@ -445,10 +524,78 @@ impl Ui {
         }
     }
 
-    fn updated(&mut self, update: Update) {
-        crate::log_info!("updated to {}", update.version);
-        self.update = Some(update);
-        self.restart_if_idle();
+    fn check_for_updates(&mut self) {
+        if self.update.is_some() {
+            self.announce = true;
+            return self.notify_pending_update();
+        }
+        let Some(updates) = &self.updates else { return };
+        self.checking = updates.send(()).is_ok();
+        if !self.checking {
+            self.tray.notify("Botchini Desktop", "Reopen the app to finish updating.");
+        }
+    }
+
+    fn update_checked(&mut self, result: UpdateCheck) {
+        let asked = std::mem::take(&mut self.checking);
+        match result {
+            Ok(Some(update)) => {
+                crate::log_info!("updated to {}", update.version);
+                self.update = Some(update);
+                self.announce = asked;
+                self.restart_if_idle();
+                if asked {
+                    self.notify_pending_update();
+                }
+            }
+            Ok(None) if asked => {
+                self.tray.notify("Botchini Desktop", concat!("v", env!("CARGO_PKG_VERSION"), " is the latest version."));
+            }
+            Err(e) if asked => self.tray.notify("Could not check for updates", &e),
+            _ => {}
+        }
+    }
+
+    fn notify_pending_update(&self) {
+        let Some(update) = &self.update else { return };
+        let when = if self.running.is_some() { "when the stream ends" } else { "when you close its window" };
+        self.tray.notify("Botchini Desktop", &format!("v{} is ready. The app restarts {when}.", update.version));
+    }
+
+    fn set_quality(&mut self, quality: Quality) {
+        if quality == self.quality {
+            return;
+        }
+        self.quality = quality;
+        if let Err(e) = crate::save_quality(quality) {
+            crate::log_warn!("could not save the stream quality: {e}");
+        }
+    }
+
+    fn show_user_name(&self, name: &str) {
+        let text = if name.is_empty() { String::new() } else { format!("Logged in as {name}") };
+        let _ = unsafe { SetWindowTextW(self.user, &HSTRING::from(text)) };
+    }
+
+    fn fetch_user_name(&self) {
+        let Some(key) = self.key.clone() else { return };
+        let (whip_url, notify) = (self.whip_url.clone(), self.window.0 as isize);
+        std::thread::spawn(move || {
+            for _ in 0..10 {
+                match login::user_name(&whip_url, &key) {
+                    Ok(name) => {
+                        let user = LPARAM(Box::into_raw(Box::new(UserName { key, name })) as isize);
+                        let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_USER_NAME, WPARAM(0), user) };
+                        return;
+                    }
+                    Err(ureq::Error::StatusCode(status)) => {
+                        return crate::log_warn!("could not get the user name: the server answered {status}");
+                    }
+                    Err(e) => crate::log_warn!("could not get the user name: {e}"),
+                }
+                std::thread::sleep(NAME_RETRY);
+            }
+        });
     }
 
     fn restart_if_idle(&mut self) {
@@ -460,7 +607,7 @@ impl Ui {
             crate::log_warn!("could not save the stream key: {e}");
         }
         self.instance = None;
-        match update.restart() {
+        match update.restart(self.announce) {
             Ok(()) => {
                 self.closing = true;
                 unsafe { PostQuitMessage(0) }
@@ -483,7 +630,7 @@ impl Ui {
         };
 
         let session = Arc::new(Session::default());
-        let config = (self.config)(key);
+        let config = (self.config)(key, self.quality);
         let title = window.title.clone();
         let thread = {
             let session = session.clone();
@@ -549,6 +696,7 @@ impl Ui {
                 }
                 crate::telemetry::set_key(Some(&login.stream_key));
                 self.key = Some(login.stream_key);
+                self.show_user_name(&login.user);
                 self.show_view();
                 self.open();
                 self.set_status(&format!("Logged in as {} on {}. {PICK_A_WINDOW}", login.user, login.server));
@@ -563,7 +711,7 @@ impl Ui {
 
     fn set_streaming(&self, streaming: bool) {
         unsafe {
-            for control in [self.refresh, self.list] {
+            for &control in [self.refresh, self.list].iter().chain(&self.choices) {
                 let _ = EnableWindow(control, !streaming);
             }
             let _ = EnableWindow(self.start, true);

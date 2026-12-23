@@ -28,6 +28,7 @@ pub enum Kind {
     Primary = 1,
     Secondary,
     Danger,
+    Choice,
 }
 
 pub struct Theme {
@@ -35,6 +36,7 @@ pub struct Theme {
     pub text: HFONT,
     pub strong: HFONT,
     pub title: HFONT,
+    pub small: HFONT,
 }
 
 thread_local! {
@@ -58,6 +60,7 @@ fn load() -> Theme {
         text: font(14, FW_NORMAL),
         strong: font(14, FW_SEMIBOLD),
         title: font(20, FW_BOLD),
+        small: font(12, FW_NORMAL),
     }
 }
 
@@ -118,17 +121,27 @@ pub fn draw_button(lparam: LPARAM) -> Option<LRESULT> {
         return Some(LRESULT(CDRF_DODEFAULT as isize));
     }
     let is = |state: NMCUSTOMDRAW_DRAW_STATE_FLAGS| draw.uItemState.0 & state.0 != 0;
+    let choice = kind == Kind::Choice as isize;
+    let checked = choice && unsafe { SendMessageW(button, BM_GETCHECK, None, None) }.0 == BST_CHECKED.0 as isize;
     let (normal, hover) = match kind {
         k if k == Kind::Primary as isize => (0x4f39f6, 0x615fff),
         k if k == Kind::Danger as isize => (0xe7000b, 0xfb2c36),
         _ => (CARD_HOVER, 0x4a5565),
     };
     let (fill, text) = match () {
+        _ if checked && is(CDIS_DISABLED) => (CARD_HOVER, MUTED),
         _ if is(CDIS_DISABLED) => (CARD, DISABLED),
+        _ if checked => (CARD_HOVER, WHITE),
+        _ if choice => (if is(CDIS_HOT) { CARD_HOVER } else { CARD }, MUTED),
         _ if is(CDIS_HOT) && !is(CDIS_SELECTED) => (hover, WHITE),
         _ => (normal, WHITE),
     };
-    let ring = (is(CDIS_FOCUS) && is(CDIS_SHOWKEYBOARDCUES)).then_some(RING);
+    let focused = is(CDIS_FOCUS) && is(CDIS_SHOWKEYBOARDCUES);
+    let ring = match () {
+        _ if focused && choice => Some(WHITE),
+        _ if focused || (checked && !is(CDIS_DISABLED)) => Some(RING),
+        _ => None,
+    };
     let mut label = [0u16; 128];
     let len = unsafe { GetWindowTextW(button, &mut label) } as usize;
     fill_rect(draw.hdc, &draw.rc, BACKGROUND);
