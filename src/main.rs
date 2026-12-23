@@ -22,6 +22,8 @@ mod publisher;
 mod session;
 #[cfg(windows)]
 mod ui;
+#[cfg(any(windows, test))]
+mod update;
 mod video;
 mod whip;
 
@@ -93,6 +95,11 @@ struct Args {
     #[arg(long)]
     media_foundation: bool,
 
+    /// Windows only: where the app looks for its latest release when it opens, or `off`.
+    #[cfg(windows)]
+    #[arg(long, env = "BOTCHINI_UPDATE_URL", default_value = update::LATEST_RELEASE_URL)]
+    update_url: String,
+
     /// Windows only: list capturable windows and exit.
     #[arg(long)]
     list_windows: bool,
@@ -143,7 +150,10 @@ fn run(args: Args) -> Result<(), BoxErr> {
                 .ok_or_else(|| format!("no window title contains '{title}'"))?,
         ),
         #[cfg(windows)]
-        (None, false) => return ui::run(key, Box::new(move |key| config(&args, key))),
+        (None, false) => {
+            let update_url = args.update_url.clone();
+            return ui::run(key, update_url, Box::new(move |key| config(&args, key)));
+        }
         _ => {
             let (width, height) = parse_size(&args.size)?;
             Source::Pattern {

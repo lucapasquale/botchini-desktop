@@ -13,6 +13,10 @@ portable `.exe`.
 3. The stream ends when you press **Stop streaming**, close the app, or close the
    shared window.
 
+The app updates itself from the latest GitHub release when it opens, and restarts unless a
+stream is running. The previous version is kept as `botchini-desktop.old.exe`. Pass
+`--update-url off` to disable it.
+
 The app is not signed, so Windows SmartScreen asks the first time: *More info → Run
 anyway*.
 
@@ -47,6 +51,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 |---|---|
 | `main.rs` | Command line, stream key storage |
 | `ui.rs` | The app's window |
+| `update.rs` | Self-update |
 | `session.rs` | Starts and stops the threads of one stream |
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
@@ -66,6 +71,16 @@ From macOS or Linux, with `cargo`, `cmake`, `nasm` and
 scripts/build-windows.sh   # writes dist/botchini-desktop.exe
 cargo test
 ```
+
+## Release
+
+Bump `version` in `Cargo.toml`, build, then:
+
+```sh
+gh release create v<version> dist/botchini-desktop.exe
+```
+
+The tag must match `Cargo.toml`. Pre-releases are not installed by the updater.
 
 ## Not done yet
 

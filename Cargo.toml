@@ -33,6 +33,7 @@ rcgen = { version = "0.14", features = ["ring", "pem"] }
 clap = { version = "4", features = ["derive", "env"] }
 openh264 = "0.9"
 serde_json = "1"
+ring = "0.17"
 # Audio encoder (builds the bundled libopus with cmake).
 opus = "0.4"
 # Platform bindings (Windows Graphics Capture, WASAPI, Media Foundation).
