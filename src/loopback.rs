@@ -4,9 +4,7 @@
 //! system mix, which would send the user's Discord call back to the people in it.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, w, Interface, Ref, HRESULT};
@@ -43,17 +41,17 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     }
 }
 
-/// Captures and encodes until `stop` flips. Calls `started` once the audio is flowing.
+/// Captures and encodes until `stop` says so. Calls `started` once the audio is flowing.
 pub fn run(
     pid: u32,
     epoch: Instant,
-    stop: Arc<AtomicBool>,
-    mut encoder: AudioEncoder,
+    stop: impl Fn() -> bool,
+    encoder: &mut AudioEncoder,
     started: impl FnOnce(),
 ) -> Result<(), BoxErr> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = capture(pid, epoch, stop, &mut encoder, started);
+        let result = capture(pid, epoch, stop, encoder, started);
         CoUninitialize();
         result
     }
@@ -62,7 +60,7 @@ pub fn run(
 unsafe fn capture(
     pid: u32,
     epoch: Instant,
-    stop: Arc<AtomicBool>,
+    stop: impl Fn() -> bool,
     encoder: &mut AudioEncoder,
     started: impl FnOnce(),
 ) -> Result<(), BoxErr> {
@@ -93,7 +91,7 @@ unsafe fn capture(
         started();
 
         let mut pcm: Vec<i16> = Vec::new();
-        while !stop.load(Ordering::Relaxed) {
+        while !stop() {
             // A silent app may never signal, and its silence still has to be sent
             WaitForSingleObject(event.0, 20);
             pcm.clear();
