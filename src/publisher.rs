@@ -316,7 +316,7 @@ impl Publisher {
             match socket.recv_from(&mut buf) {
                 Ok((n, src)) => {
                     if std::env::var("BD_TRACE").is_ok() {
-                        eprintln!("[rx] {} bytes from {} first={:02x} dtls_active={}", n, src, buf.first().copied().unwrap_or(0), dtls_active.load(Ordering::Relaxed));
+                        eprintln!("[rx] {} bytes from {} first={:02x} dtls_active={} {}", n, src, buf.first().copied().unwrap_or(0), dtls_active.load(Ordering::Relaxed), stun_summary(&buf[..n]));
                     }
                     let contents = str0m::net::DatagramRecv::try_from(&buf[..n])
                         .map_err(|e| format!("datagram parse: {e}"))?;
@@ -373,6 +373,50 @@ fn hex_dump(b: &[u8]) -> String {
         s.push_str(&format!("{x:02x}"));
     }
     s
+}
+
+/// BD_TRACE: one-line STUN attribute summary for a received datagram —
+/// type, username value, and which attributes are present. Lets us tell
+/// "server rejected our check" (no valid pair forms) from "our check
+/// never arrived" without a packet capture. Empty for non-STUN.
+fn stun_summary(b: &[u8]) -> String {
+    if b.len() < 20 || b[0] >> 6 != 0 {
+        return String::new();
+    }
+    let mtype = u16::from_be_bytes([b[0], b[1]]);
+    let mlen = u16::from_be_bytes([b[2], b[3]]) as usize;
+    let mut off = 20usize;
+    let end = (20 + mlen).min(b.len());
+    let mut parts: Vec<String> = Vec::new();
+    while off + 4 <= end {
+        let atype = u16::from_be_bytes([b[off], b[off + 1]]);
+        let alen = u16::from_be_bytes([b[off + 2], b[off + 3]]) as usize;
+        let voff = off + 4;
+        if voff + alen > end {
+            break;
+        }
+        let name = match atype {
+            0x0006 => "USERNAME".to_string(),
+            0x0008 => "MI".to_string(),
+            0x8028 => "FINGERPRINT".to_string(),
+            0x0025 => "USE-CANDIDATE".to_string(),
+            0x8029 => "ICE-CONTROLLING".to_string(),
+            0x802A => "ICE-CONTROLLED".to_string(),
+            0x0020 => "XOR-MAPPED".to_string(),
+            0x0001 => "MAPPED".to_string(),
+            0x0024 => "PRIORITY".to_string(),
+            0x0009 => "UNKNOWN-ATTR".to_string(),
+            _ => format!("0x{atype:04x}"),
+        };
+        if atype == 0x0006 {
+            let user = String::from_utf8_lossy(&b[voff..voff + alen]);
+            parts.push(format!("user={user}"));
+        } else {
+            parts.push(name);
+        }
+        off = voff + ((alen + 3) & !3);
+    }
+    format!("[stun type={mtype:04x} {}]", parts.join(","))
 }
 
 /// One STUN binding request -> srflx candidate on `socket`'s bound port.
