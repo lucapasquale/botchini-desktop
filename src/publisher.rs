@@ -386,10 +386,16 @@ fn srflx_candidate(
     };
     let server: std::net::SocketAddr = {
         use std::net::ToSocketAddrs;
-        format!("{host}:{port}")
-            .to_socket_addrs()
-            .map_err(|e| format!("stun server {stun_url}: {e}"))?
-            .next()
+        let addrs: Vec<std::net::SocketAddr> =
+            format!("{host}:{port}").to_socket_addrs().map_err(|e| format!("stun server {stun_url}: {e}"))?.collect();
+        // Our socket is IPv4; getaddrinfo commonly returns the IPv6 answer
+        // first (stun.l.google.com does), which fails every send. Prefer the
+        // first address whose family matches the bound socket.
+        let bound_v6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+        addrs
+            .into_iter()
+            .find(|a| a.is_ipv6() == bound_v6)
+            .or_else(|| format!("{host}:{port}").to_socket_addrs().ok().and_then(|mut it| it.next()))
             .ok_or_else(|| -> Box<dyn Error + Send + Sync> { format!("stun host did not resolve: {host}").into() })?
     };
 
