@@ -225,7 +225,7 @@ impl Publisher {
                 match rtc.poll_output() {
                     Ok(Output::Transmit(t)) => {
                         if std::env::var("BD_TRACE").is_ok() {
-                            eprintln!("[tx] {} bytes -> {} first={:02x}", t.contents.len(), t.destination, t.contents.first().copied().unwrap_or(0));
+                            eprintln!("[tx] {} bytes -> {} first={:02x} {}", t.contents.len(), t.destination, t.contents.first().copied().unwrap_or(0), stun_summary(&t.contents));
                             if t.contents.first() == Some(&22) {
                                 eprintln!("[tx-dtls] {}", hex_dump(&t.contents));
                             }
@@ -400,8 +400,8 @@ fn stun_summary(b: &[u8]) -> String {
             0x0008 => "MI".to_string(),
             0x8028 => "FINGERPRINT".to_string(),
             0x0025 => "USE-CANDIDATE".to_string(),
-            0x8029 => "ICE-CONTROLLING".to_string(),
-            0x802A => "ICE-CONTROLLED".to_string(),
+            0x8029 => "ICE-CONTROLLED".to_string(),
+            0x802A => "ICE-CONTROLLING".to_string(),
             0x0020 => "XOR-MAPPED".to_string(),
             0x0001 => "MAPPED".to_string(),
             0x0024 => "PRIORITY".to_string(),
