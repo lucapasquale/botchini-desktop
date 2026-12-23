@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::capture::{list_windows, WindowInfo};
 use crate::login::{self, Login};
 use crate::session::{self, Config, Session, Source};
+use crate::update::{self, Update};
 use crate::BoxErr;
 
 const ID_REFRESH: usize = 1;
@@ -29,6 +30,7 @@ const ID_LOGIN: usize = 4;
 /// Posted by the session thread when it ends.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
 const WM_LOGIN_ENDED: u32 = WM_APP + 3;
+const WM_UPDATED: u32 = WM_APP + 2;
 const LISTBOX_ERROR: isize = -1;
 
 struct Ui {
@@ -69,6 +71,7 @@ thread_local! {
 pub fn run(
     saved_key: Option<String>,
     whip_url: String,
+    update_url: String,
     config: Box<dyn Fn(String) -> Config>,
 ) -> Result<(), BoxErr> {
     unsafe {
@@ -147,6 +150,7 @@ pub fn run(
         ui.refresh();
         UI.with(|cell| *cell.borrow_mut() = Some(ui));
         let _ = ShowWindow(window, SW_SHOW);
+        install_update(window, update_url);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -192,6 +196,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 ui.login_ended();
                 true
             }
+            WM_UPDATED => {
+                ui.updated(unsafe { *Box::from_raw(lparam.0 as *mut Update) });
+                true
+            }
             WM_CLOSE => {
                 ui.closing = true;
                 match &ui.running {
@@ -212,6 +220,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
+}
+
+fn install_update(window: HWND, url: String) {
+    let notify = window.0 as isize;
+    std::thread::spawn(move || match update::install_latest(&url) {
+        Ok(Some(update)) => {
+            let update = LPARAM(Box::into_raw(Box::new(update)) as isize);
+            let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_UPDATED, WPARAM(0), update) };
+        }
+        Ok(None) => {}
+        Err(e) => crate::log_warn!("could not update: {e}"),
+    });
 }
 
 impl Ui {
@@ -240,15 +260,37 @@ impl Ui {
         self.set_status("Pick a window and start streaming.");
     }
 
+    fn typed_key(&self) -> String {
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(self.key, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..len]).trim().to_owned()
+    }
+
+    fn updated(&self, update: Update) {
+        crate::log_info!("updated to {}", update.version);
+        if self.running.is_some() || self.logging_in.is_some() || self.closing {
+            return;
+        }
+        let key = self.typed_key();
+        if !key.is_empty() && let Err(e) = crate::save_key(&key) {
+            crate::log_warn!("could not save the stream key: {e}");
+        }
+        match update.restart() {
+            Ok(()) => unsafe { PostQuitMessage(0) },
+            Err(e) => {
+                crate::log_warn!("could not restart: {e}");
+                self.set_status(&format!("Updated to {}. Reopen the app to use it.", update.version));
+            }
+        }
+    }
+
     fn toggle(&mut self) {
         if let Some(running) = &self.running {
             running.session.stop.store(true, Ordering::Relaxed);
             let _ = unsafe { EnableWindow(self.start, false) };
             return self.set_status("Stopping…");
         }
-        let mut buf = [0u16; 512];
-        let len = unsafe { GetWindowTextW(self.key, &mut buf) } as usize;
-        let key = String::from_utf16_lossy(&buf[..len]).trim().to_owned();
+        let key = self.typed_key();
         if key.is_empty() {
             return self.set_status("Log in with Discord first.");
         }
