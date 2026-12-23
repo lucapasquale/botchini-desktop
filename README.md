@@ -85,13 +85,13 @@ cargo test
 
 ## Release
 
-Bump `version` in `Cargo.toml`, build, then:
+Merging to `main` publishes a release, which installed apps pick up by themselves. The patch
+version goes up on each one. For a bigger step, set `version` in `Cargo.toml`.
 
-```sh
-gh release create v<version> dist/botchini-desktop.exe
-```
+Changes to only `.md` files or `.github/` don't release. To release by hand, run the
+**Release** workflow on `main`.
 
-The tag must match `Cargo.toml`. Pre-releases are not installed by the updater.
+Each pull request builds the `.exe` too: download it from the workflow run to test it.
 
 ## Not done yet
 
