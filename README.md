@@ -35,6 +35,12 @@ It also works from a terminal, where every option is listed by `--help`:
 .\botchini-desktop.exe --pattern --duration-secs 30   # test picture and beep
 ```
 
+## League of Legends
+
+Pick the client or the game: the stream moves to the game when a match opens and back to the
+client when it ends, sound included. If neither is open for a minute, the stream ends. Set
+the game's window mode to **Borderless**.
+
 ## Limits
 
 - Windows 10 2004 or newer. The yellow capture border can only be hidden on Windows 11.
@@ -64,6 +70,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `tray.rs` | Tray icon and menu, single instance, start with Windows |
 | `update.rs` | Self-update |
 | `session.rs` | Starts and stops the threads of one stream |
+| `league.rs` | Follows League from the client to the game and back |
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
 | `publisher.rs`, `whip.rs` | WebRTC connection and WHIP requests |

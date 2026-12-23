@@ -13,6 +13,8 @@ mod capture;
 #[cfg(any(windows, test))]
 mod grid;
 mod image;
+#[cfg(any(windows, test))]
+mod league;
 mod logger;
 #[cfg(any(windows, test))]
 mod login;
@@ -36,6 +38,8 @@ mod ui;
 mod update;
 mod video;
 mod whip;
+#[cfg(any(windows, test))]
+mod window;
 
 use std::error::Error;
 use std::path::PathBuf;
