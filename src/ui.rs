@@ -1,7 +1,7 @@
 //! The app's window (plain Win32 controls): stream key, window list and a start button.
 
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,9 +14,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::{list_windows, WindowInfo};
+use crate::login::{self, Login};
 use crate::session::{self, Config, Session, Source};
 use crate::update::{self, Update};
 use crate::BoxErr;
@@ -24,23 +26,33 @@ use crate::BoxErr;
 const ID_REFRESH: usize = 1;
 const ID_LIST: usize = 2;
 const ID_START: usize = 3;
+const ID_LOGIN: usize = 4;
 /// Posted by the session thread when it ends.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
+const WM_LOGIN_ENDED: u32 = WM_APP + 3;
 const WM_UPDATED: u32 = WM_APP + 2;
 const LISTBOX_ERROR: isize = -1;
 
 struct Ui {
     window: HWND,
     key: HWND,
+    login: HWND,
     refresh: HWND,
     list: HWND,
     start: HWND,
     status: HWND,
     windows: Vec<WindowInfo>,
     config: Box<dyn Fn(String) -> Config>,
+    whip_url: String,
     running: Option<Running>,
+    logging_in: Option<LoggingIn>,
     /// Closing was asked for while streaming: the app exits once the session is over.
     closing: bool,
+}
+
+struct LoggingIn {
+    cancel: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Result<Login, String>>,
 }
 
 struct Running {
@@ -58,6 +70,7 @@ thread_local! {
 /// the stream key.
 pub fn run(
     saved_key: Option<String>,
+    whip_url: String,
     update_url: String,
     config: Box<dyn Fn(String) -> Config>,
 ) -> Result<(), BoxErr> {
@@ -110,10 +123,11 @@ pub fn run(
             windows::core::Result::Ok(hwnd)
         };
         let tab = WS_TABSTOP.0;
-        control(w!("STATIC"), w!("Stream key (from your server's screens page, \"From OBS\" tab)"), 0, (16, 14, 488, 20), 0)?;
+        control(w!("STATIC"), w!("Log in, or paste a stream key from your server's screens page"), 0, (16, 14, 488, 20), 0)?;
         let key = control(
-            w!("EDIT"), w!(""), tab | WS_BORDER.0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32, (16, 36, 488, 26), 0,
+            w!("EDIT"), w!(""), tab | WS_BORDER.0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32, (16, 36, 308, 28), 0,
         )?;
+        let login = control(w!("BUTTON"), w!("Log in with Discord"), tab, (334, 36, 170, 28), ID_LOGIN)?;
         control(w!("STATIC"), w!("Window to share"), 0, (16, 82, 300, 20), 0)?;
         let refresh = control(w!("BUTTON"), w!("Refresh"), tab, (414, 74, 90, 28), ID_REFRESH)?;
         let list = control(
@@ -127,8 +141,8 @@ pub fn run(
         let status = control(w!("STATIC"), w!(""), SS_NOPREFIX_STYLE, (16, 418, 488, 50), 0)?;
 
         let mut ui = Ui {
-            window, key, refresh, list, start, status,
-            windows: vec![], config, running: None, closing: false,
+            window, key, login, refresh, list, start, status, whip_url,
+            windows: vec![], config, running: None, logging_in: None, closing: false,
         };
         if let Some(saved) = saved_key {
             SetWindowTextW(key, &HSTRING::from(saved))?;
@@ -164,7 +178,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 match (id, notification) {
                     (ID_REFRESH, BN_CLICKED) => ui.refresh(),
                     (ID_START, BN_CLICKED) => ui.toggle(),
-                    (ID_LIST, LBN_DBLCLK) if ui.running.is_none() => ui.toggle(),
+                    (ID_LOGIN, BN_CLICKED) => ui.toggle_login(),
+                    (ID_LIST, LBN_DBLCLK) if ui.running.is_none() && ui.logging_in.is_none() => ui.toggle(),
                     _ => return false,
                 }
                 true
@@ -175,6 +190,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             WM_SESSION_ENDED => {
                 ui.session_ended();
+                true
+            }
+            WM_LOGIN_ENDED => {
+                ui.login_ended();
                 true
             }
             WM_UPDATED => {
@@ -249,7 +268,7 @@ impl Ui {
 
     fn updated(&self, update: Update) {
         crate::log_info!("updated to {}", update.version);
-        if self.running.is_some() || self.closing {
+        if self.running.is_some() || self.logging_in.is_some() || self.closing {
             return;
         }
         let key = self.typed_key();
@@ -273,7 +292,7 @@ impl Ui {
         }
         let key = self.typed_key();
         if key.is_empty() {
-            return self.set_status("Paste your stream key first.");
+            return self.set_status("Log in with Discord first.");
         }
         let Some(window) = self.selected().cloned() else {
             return self.set_status("Pick a window from the list first.");
@@ -304,9 +323,63 @@ impl Ui {
         self.set_status("Connecting…");
     }
 
+    fn toggle_login(&mut self) {
+        if let Some(logging_in) = &self.logging_in {
+            return logging_in.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let cancel = cancel.clone();
+            let whip_url = self.whip_url.clone();
+            let notify = self.window.0 as isize;
+            std::thread::spawn(move || {
+                let run = || login::run(&whip_url, &cancel, open_browser).map_err(|e| e.to_string());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                    .unwrap_or_else(|_| Err("internal error, see botchini-desktop.log".into()));
+                let _ = unsafe {
+                    PostMessageW(Some(HWND(notify as *mut _)), WM_LOGIN_ENDED, WPARAM(0), LPARAM(0))
+                };
+                result
+            })
+        };
+        self.logging_in = Some(LoggingIn { cancel, thread });
+        self.set_logging_in(true);
+        self.set_status("Finish logging in on your browser…");
+    }
+
+    fn set_logging_in(&self, logging_in: bool) {
+        unsafe {
+            for control in [self.key, self.start] {
+                let _ = EnableWindow(control, !logging_in);
+            }
+            let label = if logging_in { w!("Cancel login") } else { w!("Log in with Discord") };
+            let _ = SetWindowTextW(self.login, label);
+        }
+    }
+
+    fn login_ended(&mut self) {
+        let Some(logging_in) = self.logging_in.take() else { return };
+        let result = logging_in.thread.join().unwrap_or_else(|_| Err("internal error".into()));
+        self.set_logging_in(false);
+        match result {
+            Ok(login) => {
+                let _ = unsafe { SetWindowTextW(self.key, &HSTRING::from(&login.stream_key)) };
+                if let Err(e) = crate::save_key(&login.stream_key) {
+                    crate::log_warn!("could not save the stream key: {e}");
+                }
+                let _ = unsafe { SetForegroundWindow(self.window) };
+                self.set_status(&format!("Logged in as {} on {}. Pick a window and start streaming.", login.user, login.server));
+            }
+            Err(e) => {
+                crate::log_warn!("login failed: {e}");
+                self.set_status(&format!("Login failed: {e}."));
+            }
+        }
+    }
+
     fn set_streaming(&self, streaming: bool) {
         unsafe {
-            for control in [self.key, self.refresh, self.list] {
+            for control in [self.key, self.login, self.refresh, self.list] {
                 let _ = EnableWindow(control, !streaming);
             }
             let _ = EnableWindow(self.start, true);
@@ -360,4 +433,9 @@ impl Ui {
             Err(e) => format!("Stream failed: {e}"),
         });
     }
+}
+
+fn open_browser(url: &str) -> Result<(), BoxErr> {
+    let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+    if result.0 as usize > 32 { Ok(()) } else { Err("could not open the browser".into()) }
 }

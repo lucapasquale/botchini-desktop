@@ -12,6 +12,8 @@ mod audio;
 mod capture;
 mod image;
 mod logger;
+#[cfg(any(windows, test))]
+mod login;
 #[cfg(windows)]
 mod loopback;
 mod metrics;
@@ -151,8 +153,8 @@ fn run(args: Args) -> Result<(), BoxErr> {
         ),
         #[cfg(windows)]
         (None, false) => {
-            let update_url = args.update_url.clone();
-            return ui::run(key, update_url, Box::new(move |key| config(&args, key)));
+            let (whip_url, update_url) = (args.whip_url.clone(), args.update_url.clone());
+            return ui::run(key, whip_url, update_url, Box::new(move |key| config(&args, key)));
         }
         _ => {
             let (width, height) = parse_size(&args.size)?;
@@ -165,7 +167,7 @@ fn run(args: Args) -> Result<(), BoxErr> {
 
     let key = key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).ok_or(
         "no stream key: pass --stream-key, set BOTCHINI_STREAM_KEY, or create stream-key.txt \
-         next to the app (get one on your server's screens page, \"From OBS\" tab)",
+         next to the app (log in from the app's window, or get one on your server's screens page)",
     )?;
     let session = Arc::new(Session::default());
     #[cfg(unix)]
