@@ -95,7 +95,7 @@ impl FrameSink for Pattern {
 /// Wraps raw NAL payloads (no start codes) into a single Annex-B access
 /// unit. Splits an existing Annex-B stream into NALs and re-emits each
 /// with a 4-byte start code, which is normalization-safe either way.
-fn annexb_wrap(data: &[u8]) -> Vec<u8> {
+pub fn annexb_wrap(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
     let mut starts: Vec<usize> = Vec::new();
     let mut i = 0;

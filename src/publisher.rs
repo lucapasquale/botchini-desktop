@@ -270,24 +270,31 @@ impl Publisher {
             if connected && now >= next_frame_at {
                 match source.produce(now) {
                     Some((data, pts, _is_key)) => {
-                        let rtp_time = MediaTime::new(
-                            (pts.as_secs_f64() * video_freq.get() as f64) as u64,
-                            video_freq,
-                        );
-                        let w = rtc.writer(mid).ok_or("writer gone")?;
-                        w.write(video_pt, now, rtp_time, Arc::<[u8]>::from(data))
-                            .map_err(|e| format!("write frame: {e}"))?;
-                        self.frames_sent += 1;
-                        frame_index += 1;
+                        // Capture returns `Some(empty)` while its encoder
+                        // primes (no AU yet) — skip the tick instead of
+                        // publishing a zero-length frame.
+                        if data.is_empty() {
+                            next_frame_at = now + frame_dur;
+                        } else {
+                            let rtp_time = MediaTime::new(
+                                (pts.as_secs_f64() * video_freq.get() as f64) as u64,
+                                video_freq,
+                            );
+                            let w = rtc.writer(mid).ok_or("writer gone")?;
+                            w.write(video_pt, now, rtp_time, Arc::<[u8]>::from(data))
+                                .map_err(|e| format!("write frame: {e}"))?;
+                            self.frames_sent += 1;
+                            frame_index += 1;
+                            next_frame_at = started + frame_dur * (frame_index as u32 + 1);
+                            if next_frame_at <= now {
+                                next_frame_at = now + frame_dur;
+                            }
+                        }
                     }
                     None => {
                         crate::log_info!("frame source finished (window closed)");
                         break 'outer Ok(());
                     }
-                }
-                next_frame_at = started + frame_dur * (frame_index as u32 + 1);
-                if next_frame_at <= now {
-                    next_frame_at = now + frame_dur;
                 }
             }
 

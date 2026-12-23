@@ -119,8 +119,9 @@ impl FrameSink for WindowCapture {
         }
         let mut q = self.state.queue.lock().unwrap();
         if q.is_empty() {
-            // Still capturing but encoder hasn't flushed yet: skip tick.
-            // (Publisher polls; empty Vec would mean "no frame" upstream.)
+            // Still capturing but the encoder has not flushed yet: return
+            // `Some(empty)` so the publisher skips this tick instead of
+            // mistaking it for "window closed".
             return Some((Vec::new(), Duration::ZERO, false));
         }
         // Newest AU keeps latency minimal; older ones are stale on arrival.
@@ -184,7 +185,10 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         let (w, h) = ctx.flags;
         // 6 Mbps CBR, 60 fps — encoder created on this thread (COM/MF are
         // apartment-bound; the capture thread is the right home for it).
-        let encoder = crate::encoder::HwEncoder::new(w, h, 60, 6_000_000)
+        // `create_encoder` tries hardware MF, then the inbox software
+        // MFT, then pure-Rust openh264, so a machine without a usable MF
+        // encoder still publishes.
+        let encoder = crate::encoder::create_encoder(w, h, 60, 6_000_000)
             .map_err(|e| format!("encoder init: {e}"))?;
         Ok(Self {
             state: st.0,
@@ -207,7 +211,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         if self.state.keyframe_requested.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
         }
-        let mut buffer = match frame.buffer() {
+        let buffer = match frame.buffer() {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("[capture] frame.buffer failed: {e}");
