@@ -23,6 +23,8 @@ mod pattern;
 mod publisher;
 mod session;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod ui;
 #[cfg(any(windows, test))]
 mod update;
@@ -102,6 +104,11 @@ struct Args {
     #[arg(long, env = "BOTCHINI_UPDATE_URL", default_value = update::LATEST_RELEASE_URL)]
     update_url: String,
 
+    /// Windows only: start in the tray, without opening the window.
+    #[cfg(windows)]
+    #[arg(long)]
+    tray: bool,
+
     /// Windows only: list capturable windows and exit.
     #[arg(long)]
     list_windows: bool,
@@ -154,7 +161,7 @@ fn run(args: Args) -> Result<(), BoxErr> {
         #[cfg(windows)]
         (None, false) => {
             let (whip_url, update_url) = (args.whip_url.clone(), args.update_url.clone());
-            return ui::run(key, whip_url, update_url, Box::new(move |key| config(&args, key)));
+            return ui::run(key, whip_url, update_url, args.tray, Box::new(move |key| config(&args, key)));
         }
         _ => {
             let (width, height) = parse_size(&args.size)?;

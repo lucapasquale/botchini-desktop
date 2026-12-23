@@ -1,9 +1,9 @@
 //! The app's window (plain Win32 controls): stream key, window list and a start button.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -14,12 +14,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{ShellExecuteW, NINF_KEY, NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::{list_windows, WindowInfo};
 use crate::login::{self, Login};
 use crate::session::{self, Config, Session, Source};
+use crate::tray::{self, Instance, MenuIds, Tray};
 use crate::update::{self, Update};
 use crate::BoxErr;
 
@@ -27,11 +28,16 @@ const ID_REFRESH: usize = 1;
 const ID_LIST: usize = 2;
 const ID_START: usize = 3;
 const ID_LOGIN: usize = 4;
+const MENU: MenuIds = MenuIds { open: 10, stop: 11, startup: 12, quit: 13 };
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+const ESCAPE: usize = IDCANCEL.0 as usize;
+const REOPEN_DELAY: Duration = Duration::from_millis(300);
 /// Posted by the session thread when it ends.
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
 const WM_LOGIN_ENDED: u32 = WM_APP + 3;
 const WM_UPDATED: u32 = WM_APP + 2;
 const LISTBOX_ERROR: isize = -1;
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 struct Ui {
     window: HWND,
@@ -46,7 +52,11 @@ struct Ui {
     whip_url: String,
     running: Option<Running>,
     logging_in: Option<LoggingIn>,
-    /// Closing was asked for while streaming: the app exits once the session is over.
+    tray: Tray,
+    instance: Option<Instance>,
+    update: Option<Update>,
+    hidden_at: Option<Instant>,
+    /// Quitting was asked for while streaming: the app exits once the session is over.
     closing: bool,
 }
 
@@ -66,23 +76,30 @@ thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
 
-/// Shows the window and runs until it is closed. `config` builds a session's settings from
+/// Runs in the tray until the user quits. `config` builds a session's settings from
 /// the stream key.
 pub fn run(
     saved_key: Option<String>,
     whip_url: String,
     update_url: String,
+    start_hidden: bool,
     config: Box<dyn Fn(String) -> Config>,
 ) -> Result<(), BoxErr> {
+    let Some(single_instance) = Instance::acquire()? else {
+        if !start_hidden {
+            tray::open_running_instance();
+        }
+        return Ok(());
+    };
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            hIcon: tray::idle_icon()?,
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
-            lpszClassName: w!("BotchiniDesktop"),
+            lpszClassName: tray::WINDOW_CLASS,
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
@@ -91,16 +108,16 @@ pub fn run(
 
         let dpi = GetDpiForSystem() as i32;
         let px = move |v: i32| v * dpi / 96;
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(476) };
-        AdjustWindowRect(&mut rect, style, false)?;
+        AdjustWindowRectEx(&mut rect, style, false, WS_EX_TOOLWINDOW)?;
         let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW,
             class.lpszClassName,
             w!("Botchini Desktop"),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            0,
+            0,
             rect.right - rect.left,
             rect.bottom - rect.top,
             None,
@@ -142,14 +159,22 @@ pub fn run(
 
         let mut ui = Ui {
             window, key, login, refresh, list, start, status, whip_url,
-            windows: vec![], config, running: None, logging_in: None, closing: false,
+            windows: vec![], config, running: None, logging_in: None, tray: Tray::new(window)?,
+            instance: Some(single_instance), update: None, hidden_at: None, closing: false,
         };
+        let first_run = saved_key.is_none();
         if let Some(saved) = saved_key {
             SetWindowTextW(key, &HSTRING::from(saved))?;
         }
         ui.refresh();
+        if !start_hidden {
+            ui.open();
+        }
+        if first_run {
+            ui.tray.notify("Botchini Desktop is in the tray", "Click its icon to pick a window. Right-click it to quit.");
+        }
         UI.with(|cell| *cell.borrow_mut() = Some(ui));
-        let _ = ShowWindow(window, SW_SHOW);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         install_update(window, update_url);
 
         let mut msg = MSG::default();
@@ -159,6 +184,11 @@ pub fn run(
                 DispatchMessageW(&msg);
             }
         }
+        UI.with(|cell| {
+            if let Some(ui) = cell.borrow().as_ref() {
+                ui.tray.remove();
+            }
+        });
     }
     Ok(())
 }
@@ -167,6 +197,13 @@ pub fn run(
 const SS_NOPREFIX_STYLE: u32 = 0x80;
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == tray::WM_TRAY && lparam.0 as u32 & 0xffff == WM_CONTEXTMENU {
+        let streaming = UI.with(|cell| cell.try_borrow().is_ok_and(|ui| ui.as_ref().is_some_and(|ui| ui.running.is_some())));
+        if let Err(e) = tray::show_menu(hwnd, &MENU, streaming) {
+            crate::log_warn!("could not show the tray menu: {e}");
+        }
+        return LRESULT(0);
+    }
     // Changing a control sends messages back here while the state is borrowed. None of
     // those is one of ours, so they go to the default handler
     let handled = UI.with(|cell| {
@@ -178,6 +215,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 match (id, notification) {
                     (ID_REFRESH, BN_CLICKED) => ui.refresh(),
                     (ID_START, BN_CLICKED) => ui.toggle(),
+                    (ESCAPE, BN_CLICKED) => ui.hide(),
+                    (id, BN_CLICKED) if id == MENU.open => ui.open(),
+                    (id, BN_CLICKED) if id == MENU.stop => ui.stop(),
+                    (id, BN_CLICKED) if id == MENU.startup => ui.toggle_startup(),
+                    (id, BN_CLICKED) if id == MENU.quit => ui.quit(),
                     (ID_LOGIN, BN_CLICKED) => ui.toggle_login(),
                     (ID_LIST, LBN_DBLCLK) if ui.running.is_none() && ui.logging_in.is_none() => ui.toggle(),
                     _ => return false,
@@ -201,15 +243,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 true
             }
             WM_CLOSE => {
-                ui.closing = true;
-                match &ui.running {
-                    // The room is closed on the server before the app goes away
-                    Some(running) => {
-                        running.session.stop.store(true, Ordering::Relaxed);
-                        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                    }
-                    None => unsafe { PostQuitMessage(0) },
+                ui.hide();
+                true
+            }
+            WM_ACTIVATE if wparam.0 as u32 & 0xffff == WA_INACTIVE => {
+                if ui.logging_in.is_none() {
+                    ui.hide();
                 }
+                true
+            }
+            tray::WM_OPEN => {
+                ui.open();
+                true
+            }
+            tray::WM_TRAY => {
+                match lparam.0 as u32 & 0xffff {
+                    NIN_SELECT => ui.tray_clicked(),
+                    NIN_KEYSELECT | NIN_BALLOONUSERCLICK => ui.open(),
+                    _ => {}
+                }
+                true
+            }
+            _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                ui.tray.add();
                 true
             }
             _ => false,
@@ -223,14 +279,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 }
 
 fn install_update(window: HWND, url: String) {
+    if url == "off" {
+        return;
+    }
     let notify = window.0 as isize;
-    std::thread::spawn(move || match update::install_latest(&url) {
-        Ok(Some(update)) => {
-            let update = LPARAM(Box::into_raw(Box::new(update)) as isize);
-            let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_UPDATED, WPARAM(0), update) };
+    std::thread::spawn(move || loop {
+        match update::install_latest(&url) {
+            Ok(Some(update)) => {
+                let update = LPARAM(Box::into_raw(Box::new(update)) as isize);
+                let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_UPDATED, WPARAM(0), update) };
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => crate::log_warn!("could not update: {e}"),
         }
-        Ok(None) => {}
-        Err(e) => crate::log_warn!("could not update: {e}"),
+        std::thread::sleep(update::CHECK_INTERVAL);
     });
 }
 
@@ -244,7 +307,73 @@ impl Ui {
         if index == LISTBOX_ERROR { None } else { self.windows.get(index as usize) }
     }
 
+    fn is_open(&self) -> bool {
+        unsafe { IsWindowVisible(self.window) }.as_bool()
+    }
+
+    fn open(&mut self) {
+        if self.closing {
+            return;
+        }
+        unsafe {
+            if !self.is_open() {
+                if self.running.is_none() {
+                    self.list_windows();
+                }
+                if let Some(at) = self.tray.popup_position() {
+                    let _ = SetWindowPos(self.window, None, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                let _ = ShowWindow(self.window, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.window);
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.is_open() {
+            let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+            self.hidden_at = Some(Instant::now());
+            self.restart_if_idle();
+        }
+    }
+
+    fn tray_clicked(&mut self) {
+        if self.hidden_at.is_none_or(|at| at.elapsed() > REOPEN_DELAY) {
+            self.open();
+        }
+    }
+
+    fn toggle_startup(&self) {
+        if let Err(e) = tray::set_starts_with_windows(!tray::starts_with_windows()) {
+            crate::log_warn!("could not change starting with Windows: {e}");
+            self.tray.notify("Could not change Start with Windows", &e.message());
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(running) = &self.running {
+            running.session.stop.store(true, Ordering::Relaxed);
+            let _ = unsafe { EnableWindow(self.start, false) };
+            self.set_status("Stopping…");
+        }
+    }
+
+    fn quit(&mut self) {
+        self.closing = true;
+        let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+        match &self.running {
+            // The room is closed on the server before the app goes away
+            Some(_) => self.stop(),
+            None => unsafe { PostQuitMessage(0) },
+        }
+    }
+
     fn refresh(&mut self) {
+        self.list_windows();
+        self.set_status("Pick a window and start streaming.");
+    }
+
+    fn list_windows(&mut self) {
         let selected = self.selected().map(|w| w.title.clone());
         self.windows = list_windows();
         unsafe {
@@ -257,7 +386,6 @@ impl Ui {
                 SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(index)), None);
             }
         }
-        self.set_status("Pick a window and start streaming.");
     }
 
     fn typed_key(&self) -> String {
@@ -266,29 +394,38 @@ impl Ui {
         String::from_utf16_lossy(&buf[..len]).trim().to_owned()
     }
 
-    fn updated(&self, update: Update) {
+    fn updated(&mut self, update: Update) {
         crate::log_info!("updated to {}", update.version);
-        if self.running.is_some() || self.logging_in.is_some() || self.closing {
+        self.update = Some(update);
+        self.restart_if_idle();
+    }
+
+    fn restart_if_idle(&mut self) {
+        if self.running.is_some() || self.logging_in.is_some() || self.closing || self.is_open() {
             return;
         }
+        let Some(update) = self.update.take() else { return };
         let key = self.typed_key();
         if !key.is_empty() && let Err(e) = crate::save_key(&key) {
             crate::log_warn!("could not save the stream key: {e}");
         }
+        self.instance = None;
         match update.restart() {
-            Ok(()) => unsafe { PostQuitMessage(0) },
+            Ok(()) => {
+                self.closing = true;
+                unsafe { PostQuitMessage(0) }
+            }
             Err(e) => {
                 crate::log_warn!("could not restart: {e}");
+                self.instance = Instance::acquire().ok().flatten();
                 self.set_status(&format!("Updated to {}. Reopen the app to use it.", update.version));
             }
         }
     }
 
     fn toggle(&mut self) {
-        if let Some(running) = &self.running {
-            running.session.stop.store(true, Ordering::Relaxed);
-            let _ = unsafe { EnableWindow(self.start, false) };
-            return self.set_status("Stopping…");
+        if self.running.is_some() {
+            return self.stop();
         }
         let key = self.typed_key();
         if key.is_empty() {
@@ -318,6 +455,7 @@ impl Ui {
                 result
             })
         };
+        self.tray.set_live(Some(title.clone()));
         self.running = Some(Running { session, thread, title, live_since: None });
         self.set_streaming(true);
         self.set_status("Connecting…");
@@ -367,7 +505,7 @@ impl Ui {
                 if let Err(e) = crate::save_key(&login.stream_key) {
                     crate::log_warn!("could not save the stream key: {e}");
                 }
-                let _ = unsafe { SetForegroundWindow(self.window) };
+                self.open();
                 self.set_status(&format!("Logged in as {} on {}. Pick a window and start streaming.", login.user, login.server));
             }
             Err(e) => {
@@ -375,6 +513,7 @@ impl Ui {
                 self.set_status(&format!("Login failed: {e}."));
             }
         }
+        self.restart_if_idle();
     }
 
     fn set_streaming(&self, streaming: bool) {
@@ -426,12 +565,18 @@ impl Ui {
         if self.closing {
             return unsafe { PostQuitMessage(0) };
         }
+        self.tray.set_live(None);
         self.set_streaming(false);
-        self.refresh();
-        self.set_status(&match result {
+        self.list_windows();
+        let status = match result {
             Ok(reason) => format!("Stream ended: {reason}."),
             Err(e) => format!("Stream failed: {e}"),
-        });
+        };
+        self.set_status(&status);
+        if !self.is_open() {
+            self.tray.notify("Botchini Desktop", &status);
+        }
+        self.restart_if_idle();
     }
 }
 
