@@ -43,7 +43,7 @@ jobs:
         id: version
         run: |
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          version=$(scripts/set-release-version.sh "$latest")
+          version=$(.github/scripts/set-release-version.sh "$latest")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Test
