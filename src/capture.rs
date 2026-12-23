@@ -27,23 +27,14 @@ use windows_capture::window::Window;
 
 use crate::image::{draw_bgra, fit, I420};
 use crate::video::VideoSource;
+use crate::window::WindowInfo;
 use crate::BoxErr;
 
-const MAX_WIDTH: usize = 1920;
-const MAX_HEIGHT: usize = 1080;
+pub const MAX_WIDTH: usize = 1920;
+pub const MAX_HEIGHT: usize = 1080;
 /// Copying a frame off the GPU is expensive, so the extra ones of a high refresh rate
 /// monitor are skipped. Low enough to keep every frame at 60 Hz.
 const MIN_FRAME_GAP: Duration = Duration::from_millis(12);
-
-#[derive(Clone, Debug)]
-pub struct WindowInfo {
-    pub hwnd: isize,
-    pub title: String,
-    /// Executable name, like `chrome.exe`.
-    pub process: String,
-    /// Process that owns the window's content, and so its audio.
-    pub pid: u32,
-}
 
 /// Windows that can be shared, the same ones the user sees in Alt+Tab.
 pub fn list_windows() -> Vec<WindowInfo> {
@@ -161,10 +152,11 @@ pub struct WindowCapture {
     shared: Shared,
     control: Option<CaptureControl<Handler, BoxErr>>,
     picture: Picture,
+    size: Option<(usize, usize)>,
 }
 
 impl WindowCapture {
-    pub fn start(window: &WindowInfo) -> Result<Self, BoxErr> {
+    pub fn start(window: &WindowInfo, size: Option<(usize, usize)>) -> Result<Self, BoxErr> {
         // Hiding the yellow border needs Windows 11, and asking for it before that is an error
         let border = match GraphicsCaptureApi::is_border_settings_supported() {
             Ok(true) => DrawBorderSettings::WithoutBorder,
@@ -183,7 +175,7 @@ impl WindowCapture {
         );
         let control = Handler::start_free_threaded(settings)
             .map_err(|e| format!("could not capture the window: {e}"))?;
-        Ok(Self { shared, control: Some(control), picture: Picture::default() })
+        Ok(Self { shared, control: Some(control), picture: Picture::default(), size })
     }
 }
 
@@ -204,7 +196,7 @@ impl VideoSource for WindowCapture {
         }
         let Picture { bgra, width, height, .. } = &self.picture;
         let image = image.get_or_insert_with(|| {
-            let (w, h) = fit(*width, *height, MAX_WIDTH, MAX_HEIGHT);
+            let (w, h) = self.size.unwrap_or_else(|| fit(*width, *height, MAX_WIDTH, MAX_HEIGHT));
             I420::black(w, h)
         });
         draw_bgra(bgra, *width, *height, image);

@@ -9,7 +9,8 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::capture::{window_icon, WindowInfo};
+use crate::capture::window_icon;
+use crate::window::WindowInfo;
 use crate::grid::Grid;
 use crate::theme::{self, px};
 use crate::BoxErr;

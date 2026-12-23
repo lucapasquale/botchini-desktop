@@ -600,7 +600,7 @@ impl Ui {
             live % 60,
             stats.width.load(Ordering::Relaxed),
             stats.height.load(Ordering::Relaxed),
-            running.title,
+            running.session.title.lock().unwrap().as_ref().unwrap_or(&running.title),
         );
         self.set_status(&text);
     }

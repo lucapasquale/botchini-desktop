@@ -1,6 +1,8 @@
 //! One publishing session: starts the capture, the encoders and the publisher, and stops
 //! them together.
 
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +17,7 @@ use crate::{metrics, BoxErr};
 pub enum Source {
     Pattern { width: usize, height: usize },
     #[cfg(windows)]
-    Window(crate::capture::WindowInfo),
+    Window(crate::window::WindowInfo),
 }
 
 pub struct Config {
@@ -34,6 +36,7 @@ pub struct Session {
     pub stats: Stats,
     /// `Ok` once the audio flows, `Err` with the reason there is none.
     pub audio: Mutex<Option<Result<(), String>>>,
+    pub title: Mutex<Option<String>>,
 }
 
 impl Session {
@@ -59,10 +62,15 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
         #[cfg(windows)]
         Source::Window(_) => "window",
     };
+    #[cfg(windows)]
+    let audio_pid = Arc::new(AtomicU32::new(match &source {
+        Source::Window(window) => window.pid,
+        _ => 0,
+    }));
     let video_source: Box<dyn VideoSource> = match &source {
         &Source::Pattern { width, height } => Box::new(Pattern { width, height }),
         #[cfg(windows)]
-        Source::Window(window) => Box::new(crate::capture::WindowCapture::start(window)?),
+        Source::Window(window) => capture_window(window, session, &audio_pid)?,
     };
 
     let video = {
@@ -77,7 +85,16 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
         let (session, done, tx) = (session.clone(), done.clone(), tx.clone());
         std::thread::spawn(move || {
             // The video goes on without audio, and the UI says so
-            if let Err(e) = run_audio(source, epoch, done, tx, &session) {
+            let result = run_audio(
+                source,
+                epoch,
+                done,
+                tx,
+                &session,
+                #[cfg(windows)]
+                &audio_pid,
+            );
+            if let Err(e) = result {
                 session.set_audio(Err(e.to_string()));
             }
         })
@@ -112,12 +129,36 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     result
 }
 
+#[cfg(windows)]
+fn capture_window(
+    window: &crate::window::WindowInfo,
+    session: &Arc<Session>,
+    audio_pid: &Arc<AtomicU32>,
+) -> Result<Box<dyn VideoSource>, BoxErr> {
+    use crate::capture::{list_windows, WindowCapture, MAX_HEIGHT, MAX_WIDTH};
+
+    if !crate::league::is_league(window) {
+        return Ok(Box::new(WindowCapture::start(window, None)?));
+    }
+    let (session, audio_pid) = (session.clone(), audio_pid.clone());
+    Ok(Box::new(crate::league::LeagueCapture::start(
+        window,
+        Box::new(list_windows),
+        Box::new(|window| Ok(Box::new(WindowCapture::start(window, Some((MAX_WIDTH, MAX_HEIGHT)))?))),
+        Box::new(move |window| {
+            audio_pid.store(window.pid, Ordering::Relaxed);
+            *session.title.lock().unwrap() = Some(window.title.clone());
+        }),
+    )?))
+}
+
 fn run_audio(
     source: Source,
     epoch: Instant,
     done: Arc<AtomicBool>,
     tx: mpsc::Sender<Msg>,
     session: &Session,
+    #[cfg(windows)] audio_pid: &AtomicU32,
 ) -> Result<(), BoxErr> {
     match source {
         Source::Pattern { .. } => {
@@ -131,8 +172,25 @@ fn run_audio(
             if window.process.eq_ignore_ascii_case("explorer.exe") {
                 return Err("File Explorer windows are shared without sound".into());
             }
-            let encoder = AudioEncoder::new(tx)?;
-            crate::loopback::run(window.pid, epoch, done, encoder, || session.set_audio(Ok(())))
+            let mut encoder = AudioEncoder::new(tx)?;
+            loop {
+                let pid = audio_pid.load(Ordering::Relaxed);
+                let stop = || done.load(Ordering::Relaxed) || audio_pid.load(Ordering::Relaxed) != pid;
+                let started = || session.set_audio(Ok(()));
+                match crate::loopback::run(pid, epoch, stop, &mut encoder, started) {
+                    Ok(()) if !stop() => return Ok(()),
+                    Ok(()) => {}
+                    Err(e) => {
+                        session.set_audio(Err(e.to_string()));
+                        while !stop() {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+                if done.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
         }
     }
 }
