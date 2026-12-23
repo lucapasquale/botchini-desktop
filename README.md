@@ -6,12 +6,14 @@ portable `.exe`.
 
 ## Usage
 
-1. On your server's screens page (`/screens/<guild_id>`), **From OBS** tab, create a
-   stream key. It is shown only once.
-2. Open `botchini-desktop.exe`, paste the key, pick a window and press
-   **Start streaming**. The key is kept in `stream-key.txt` next to the app.
+1. Open `botchini-desktop.exe`, press **Log in with Discord** and pick your server in the
+   browser. Log in again to switch servers.
+2. Pick a window and press **Start streaming**.
 3. The stream ends when you press **Stop streaming**, close the app, or close the
    shared window.
+
+The login's stream key is kept in `stream-key.txt` next to the app. A key from the
+**From OBS** tab of your server's screens page can be pasted instead.
 
 The app is not signed, so Windows SmartScreen asks the first time: *More info → Run
 anyway*.
@@ -47,6 +49,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 |---|---|
 | `main.rs` | Command line, stream key storage |
 | `ui.rs` | The app's window |
+| `login.rs` | Discord login through the browser |
 | `session.rs` | Starts and stops the threads of one stream |
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
@@ -69,7 +72,6 @@ cargo test
 
 ## Not done yet
 
-- Discord login instead of the stream key
 - Hardware encoding (NVENC, QuickSync, AMF)
 - Tray icon and shortcut
 

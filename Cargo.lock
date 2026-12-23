@@ -184,12 +184,14 @@ dependencies = [
 name = "botchini-desktop"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "clap",
  "dimpl",
  "embed-manifest",
  "openh264",
  "opus",
  "rcgen",
+ "ring",
  "rustls",
  "serde_json",
  "str0m",

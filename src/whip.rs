@@ -56,7 +56,7 @@ pub fn post_offer(
         .send(offer_sdp)
         .map_err(|e| match e {
             ureq::Error::StatusCode(401) => {
-                err("the server refused the stream key, create a new one on the screens page")
+                err("the server refused the stream key, log in with Discord again")
             }
             ureq::Error::StatusCode(code) => {
                 err(format!("WHIP POST {whip_url} refused with HTTP {code}"))
