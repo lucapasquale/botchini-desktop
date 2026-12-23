@@ -67,6 +67,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
 | `publisher.rs`, `whip.rs` | WebRTC connection and WHIP requests |
+| `logger.rs`, `telemetry.rs` | Log file, logs and metrics sent to the server |
 | `pattern.rs` | Test source |
 | `mf.rs` | Media Foundation encoder, experimental (`--media-foundation`) |
 
@@ -97,23 +98,9 @@ Each pull request builds the `.exe` too: download it from the workflow run to te
 
 - Hardware encoding (NVENC, QuickSync, AMF)
 
-## Observability
+## Telemetry
 
-On by default (production endpoints baked in; CLI/env still override):
-
-- **Logs**: LoggerJSON on stderr **and** `botchini-desktop.log` next to
-  the exe, plus Loki push every 5 s / 100 lines to
-  `https://grafana-alloy.luca.codes` (`service="botchini-desktop"`).
-  Override with `--loki-endpoint` / `BOTCHINI_LOKI_ENDPOINT`; `off`
-  disables shipping (file + stderr only) for local runs.
-- **Metrics**: Prometheus remote-write every 15 s to
-  `https://prometheus.luca.codes/api/v1/write`
-  (`botchini_desktop_streaming`, `frames_sent_total`,
-  `keyframe_requests_total`, `fps`, `bitrate_kbps`, `uptime_seconds`).
-  Override with `--prom-endpoint` / `BOTCHINI_PROM_ENDPOINT`; `off`
-  disables it.
-- Cloudflare Access headers come from
-  `OTEL_EXPORTER_OTLP_CLIENT_ID` / `OTEL_EXPORTER_OTLP_CLIENT_SECRET`
-  in the environment — same credential pair the botchini server uses.
-  Without them the pushes are rejected by Cloudflare and only the local
-  file/stderr record remains.
+Logs always go to `botchini-desktop.log` next to the app. Once logged in, the app also sends
+its logs, and its fps, bitrate, resolution and keyframe requests while streaming, to the
+Botchini server every 15 seconds. The server adds your Discord name and server to them. Pass
+`--telemetry-url off`, or set `BOTCHINI_TELEMETRY_URL=off`, to disable it.

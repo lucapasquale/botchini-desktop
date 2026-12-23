@@ -361,6 +361,7 @@ impl Ui {
             return;
         }
         self.key = None;
+        crate::telemetry::set_key(None);
         self.show_view();
         if let Err(e) = crate::delete_key() {
             crate::log_warn!("could not delete the stream key: {e}");
@@ -546,6 +547,7 @@ impl Ui {
                 if let Err(e) = crate::save_key(&login.stream_key) {
                     crate::log_warn!("could not save the stream key: {e}");
                 }
+                crate::telemetry::set_key(Some(&login.stream_key));
                 self.key = Some(login.stream_key);
                 self.show_view();
                 self.open();

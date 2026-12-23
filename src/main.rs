@@ -18,7 +18,6 @@ mod logger;
 mod login;
 #[cfg(windows)]
 mod loopback;
-mod metrics;
 #[cfg(windows)]
 mod mf;
 mod pattern;
@@ -26,6 +25,7 @@ mod pattern;
 mod picker;
 mod publisher;
 mod session;
+mod telemetry;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
@@ -91,14 +91,14 @@ struct Args {
     #[arg(long)]
     window: Option<String>,
 
-    /// Loki push endpoint (base URL, e.g. https://grafana-alloy.luca.codes).
-    /// Falls back to BOTCHINI_LOKI_ENDPOINT. Unset = stderr-only logging.
-    #[arg(long, env = "BOTCHINI_LOKI_ENDPOINT")]
+    /// Where logs and stream metrics go, or `off`. Defaults to the server of the WHIP URL.
+    #[arg(long, env = "BOTCHINI_TELEMETRY_URL")]
+    telemetry_url: Option<String>,
+
+    #[arg(long, env = "BOTCHINI_LOKI_ENDPOINT", hide = true)]
     loki_endpoint: Option<String>,
 
-    /// Prometheus remote-write endpoint (full URL). Falls back to
-    /// BOTCHINI_PROM_ENDPOINT. Unset = metrics collected locally only.
-    #[arg(long, env = "BOTCHINI_PROM_ENDPOINT")]
+    #[arg(long, env = "BOTCHINI_PROM_ENDPOINT", hide = true)]
     prom_endpoint: Option<String>,
 
     /// Windows only: try the Media Foundation encoder before openh264 (experimental).
@@ -120,6 +120,15 @@ struct Args {
     list_windows: bool,
 }
 
+impl Args {
+    fn telemetry_disabled(&self) -> bool {
+        [&self.loki_endpoint, &self.prom_endpoint]
+            .into_iter()
+            .flatten()
+            .any(|endpoint| endpoint.trim().eq_ignore_ascii_case("off"))
+    }
+}
+
 fn main() -> ExitCode {
     // Being a windowed app, output only shows up when attached to the terminal it came from
     #[cfg(windows)]
@@ -131,8 +140,10 @@ fn main() -> ExitCode {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let args = Args::parse();
-    logger::Logger::init(args.loki_endpoint.clone());
-    metrics::Metrics::init(args.prom_endpoint.clone());
+    logger::Logger::init();
+    if !args.telemetry_disabled() {
+        telemetry::init(telemetry::endpoint(args.telemetry_url.as_deref(), &args.whip_url));
+    }
     std::panic::set_hook(Box::new(|info| crate::log_error!("panic: {info}")));
     crate::log_info!("botchini-desktop {} starting (whip={})", env!("CARGO_PKG_VERSION"), args.whip_url);
 
@@ -140,9 +151,7 @@ fn main() -> ExitCode {
     if let Err(e) = &result {
         crate::log_error!("failed: {e}");
     }
-    if let Some(l) = logger::Logger::get() {
-        l.shutdown();
-    }
+    telemetry::flush();
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
@@ -156,6 +165,7 @@ fn run(args: Args) -> Result<(), BoxErr> {
     }
 
     let key = args.stream_key.clone().or_else(load_key);
+    telemetry::set_key(key.as_deref().map(str::trim).filter(|key| !key.is_empty()));
     let source = match (&args.window, args.pattern) {
         #[cfg(windows)]
         (Some(title), _) => Source::Window(
@@ -263,6 +273,15 @@ fn install_sigint(stop: Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_telemetry_options_still_turn_it_off() {
+        let disabled = |args: &[&str]| Args::parse_from([&["app"], args].concat()).telemetry_disabled();
+        assert!(disabled(&["--loki-endpoint", "off"]));
+        assert!(disabled(&["--prom-endpoint", "OFF"]));
+        assert!(!disabled(&["--loki-endpoint", "https://example.com"]));
+        assert!(!disabled(&[]));
+    }
 
     #[test]
     fn parses_sizes() {
