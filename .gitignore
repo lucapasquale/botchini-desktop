@@ -1,0 +1,8 @@
+/target
+stream-key.txt
+*.pdb
+*.log
+/.cargo/
+/dist/*.exe
+.env
+*.env

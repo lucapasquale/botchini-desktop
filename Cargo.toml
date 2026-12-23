@@ -1,0 +1,76 @@
+[package]
+name = "botchini-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Native Windows publisher for Botchini screens: captures one window (video + that app's audio) and publishes it over WHIP. Portable single .exe, no installer."
+license = "MIT"
+rust-version = "1.89"
+
+[[bin]]
+name = "botchini-desktop"
+path = "src/main.rs"
+
+[dependencies]
+# WebRTC (sans-IO): drives ICE/DTLS/SRTP + WHIP offer/answer.
+# str0m with the pure-Rust crypto provider: no C build needed for the
+# Windows cross-compile (aws-lc-rs is the default but needs a full C toolchain).
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+# The str0m rust-crypto provider enables dimpl/rcgen (cert gen) which pulls
+# aws-lc-rs (C build). Need cert generation without it: dimpl/rcgen off means
+# no self-signed cert -> DTLS handshake fails. Keep provider, accept rcgen
+# only if it can use ring instead of aws-lc-rs.
+str0m-rust-crypto = { version = "0.7", default-features = false }
+# Tiny blocking HTTP client for the WHIP handshake (POST offer / DELETE session).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", features = ["ring", "std", "tls12"], default-features = false }
+# dimpl (str0m's DTLS) with the pure-Rust provider — no aws-lc-rs / C build.
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+# Certificate minting (RSA self-signed) for the DTLS handshake; the vendored
+# dimpl's generate_self_signed_certificate now takes this path too.
+rcgen = { version = "0.14", features = ["ring", "pem"] }
+# RSA key generation for the DTLS cert (rcgen's ring backend cannot mint RSA
+# keys; ring itself can — rcgen then signs the cert from the loaded key).
+clap = { version = "4", features = ["derive", "env"] }
+openh264 = "0.9"
+serde_json = "1"
+# Platform bindings (Windows Graphics Capture, WASAPI, Media Foundation).
+# Windows-only: the portable core (pattern publisher) builds/tests on Linux.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_DxMediaObjects",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+] }
+# Windows-only screen capture library (WGC).
+windows-capture = { version = "2", optional = true }
+# System tray icon.
+tray-icon = { version = "0.28", optional = true }
+# GPU-accelerated UI (same framework Discord's Phoenix rewrite uses).
+gpui = { version = "0.3", optional = true }
+gpui_platform = { version = "0.3", optional = true }
+gpui-tray = { version = "0.2", optional = true }
+
+[features]
+default = ["tray"]
+# Tray shell (GPUI + tray-icon). Off for headless/CI builds.
+tray = ["dep:gpui", "dep:gpui_platform", "dep:gpui-tray", "dep:tray-icon"]
+# Real window capture (needs a Windows target).
+capture = ["dep:windows-capture"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[patch.crates-io]
+dimpl = { path = "vendor/dimpl" }
