@@ -21,7 +21,7 @@ str0m = { version = "0.26", default-features = false, features = ["rust-crypto"]
 # only if it can use ring instead of aws-lc-rs.
 str0m-rust-crypto = { version = "0.7", default-features = false }
 # Tiny blocking HTTP client for the WHIP handshake (POST offer / DELETE session).
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", features = ["ring", "std", "tls12"], default-features = false }
 # dimpl (str0m's DTLS) with the pure-Rust provider — no aws-lc-rs / C build.
 dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }

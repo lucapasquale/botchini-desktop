@@ -88,6 +88,11 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    // rustls needs an explicit process-default crypto provider when built
+    // with `rustls-no-provider` (ureq). Without this the first HTTPS call
+    // panics with "No CryptoProvider for Rustls".
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Earliest possible trace: a pre-parse startup line in the log file.
     // A missing required argument (double-click, bare terminal run) kills
     // clap before Logger::init — without this, that failure is invisible.
