@@ -1,10 +1,8 @@
 fn main() {
-    // zig cc (the cross linker) also pulls compiler_rt.lib, which duplicates
-    // Rust's compiler_builtins (___chkstk_ms). Drop the duplicate by telling
-    // the linker to keep the first definition. GNU-ld flag only — the Apple
-    // linker rejects it, so scope it to the Windows target.
-    let target = std::env::var("TARGET").unwrap_or_default();
-    if target.contains("windows") {
-        println!("cargo::rustc-link-arg=-Wl,--allow-multiple-definition");
-    }
+    // No link-arg workaround anymore: the Windows cross-build links with
+    // real mingw GCC (crt-static), which does not need
+    // --allow-multiple-definition. That flag was for the old zig-cc path
+    // (compiler_rt duplicate); passing it to lld mangled relocations and
+    // the exe crashed at startup with an access violation in .idata.
+    let _ = std::env::var("TARGET").unwrap_or_default();
 }
