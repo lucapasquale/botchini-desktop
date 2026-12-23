@@ -12,7 +12,7 @@ use crate::audio::AudioEncoder;
 use crate::pattern::{self, Pattern};
 use crate::publisher::{Msg, Publisher, Stats};
 use crate::video::{self, VideoConfig, VideoSource};
-use crate::{metrics, BoxErr};
+use crate::{telemetry, BoxErr};
 
 pub enum Source {
     Pattern { width: usize, height: usize },
@@ -57,11 +57,6 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     let done = Arc::new(AtomicBool::new(false));
 
     // The capture starts first, so a window that can't be captured never opens a room
-    let label = match &source {
-        Source::Pattern { .. } => "pattern",
-        #[cfg(windows)]
-        Source::Window(_) => "window",
-    };
     #[cfg(windows)]
     let audio_pid = Arc::new(AtomicU32::new(match &source {
         Source::Window(window) => window.pid,
@@ -100,9 +95,7 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
         })
     };
 
-    if let Some(m) = metrics::Metrics::get() {
-        m.start_session(session.clone(), label, config.video);
-    }
+    telemetry::start_session(session.clone());
     let publisher =
         Publisher { whip_url: config.whip_url, stream_key: config.stream_key, stun: config.stun, epoch, keyframe };
     let deadline = config.duration.map(|d| epoch + d);
@@ -111,9 +104,6 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     done.store(true, Ordering::Relaxed);
     let _ = video.join();
     let _ = audio.join();
-    if let Some(m) = metrics::Metrics::get() {
-        m.end_session();
-    }
     let stats = &session.stats;
     crate::log_info!(
         "session ended after {:.1}s: {} ({} video frames, {} audio packets, {} keyframe requests)",
@@ -126,6 +116,7 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
         stats.audio_packets.load(Ordering::Relaxed),
         stats.keyframe_requests.load(Ordering::Relaxed),
     );
+    telemetry::end_session();
     result
 }
 

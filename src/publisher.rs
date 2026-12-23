@@ -57,6 +57,7 @@ pub struct Publisher {
 pub struct Stats {
     pub connected: AtomicBool,
     pub video_frames: AtomicU64,
+    pub video_bytes: AtomicU64,
     pub audio_packets: AtomicU64,
     pub keyframe_requests: AtomicU64,
     pub width: AtomicU32,
@@ -317,12 +318,14 @@ impl Publisher {
                 Ok(Msg::Video { data, pts, key }) => {
                     if stats.connected.load(Ordering::Relaxed) && (started || key) {
                         started = true;
+                        let bytes = data.len() as u64;
                         let time = MediaTime::new((pts.as_secs_f64() * video_freq.get() as f64) as u64, video_freq);
                         rtc.writer(video_mid)
                             .ok_or("video writer gone")?
                             .write(video_pt, self.epoch + pts, time, Arc::<[u8]>::from(data))
                             .map_err(|e| format!("write video: {e}"))?;
                         stats.video_frames.fetch_add(1, Ordering::Relaxed);
+                        stats.video_bytes.fetch_add(bytes, Ordering::Relaxed);
                     }
                 }
                 Ok(Msg::Audio { data, position }) => {
