@@ -120,9 +120,17 @@ impl Publisher {
             .enable_opus(false, false)
             .build(Instant::now());
 
-        // An unspecified bind (0.0.0.0) is not a usable candidate address:
-        // str0m rejects it. Substitute the outbound interface address.
-        let host_addr = if local.ip().is_unspecified() {
+        // The address we declare to str0m as the local destination of
+        // every inbound datagram. It MUST equal a local Host candidate's
+        // address: the ICE agent (crate `is`) discards binding requests
+        // whose destination matches no local candidate, so feeding it
+        // the wildcard bind (0.0.0.0:port) makes it silently drop every
+        // remote connectivity check — no binding response ever goes
+        // out, no pair validates on the peer, and the peer's DTLS
+        // transport holds its ServerHello forever. Declare the real
+        // outbound interface address instead (same substitution the
+        // host candidate already uses below).
+        let local_dest = if local.ip().is_unspecified() {
             match outbound_addr() {
                 Some(ip) => std::net::SocketAddr::new(ip, local.port()),
                 None => local,
@@ -130,6 +138,10 @@ impl Publisher {
         } else {
             local
         };
+
+        // An unspecified bind (0.0.0.0) is not a usable candidate address:
+        // str0m rejects it. Substitute the outbound interface address.
+        let host_addr = local_dest;
         let host = Candidate::host(host_addr, "udp").map_err(|e| format!("host candidate: {e}"))?;
         let _ = rtc.add_local_candidate(host);
 
@@ -325,7 +337,7 @@ impl Publisher {
                         str0m::net::Receive {
                             proto: str0m::net::Protocol::Udp,
                             source: src,
-                            destination: socket.local_addr()?,
+                            destination: local_dest,
                             contents,
                         },
                     ))
