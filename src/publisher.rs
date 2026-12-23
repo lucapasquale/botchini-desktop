@@ -41,6 +41,20 @@ pub enum Msg {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a lost connection gets to come back.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_FOR: Duration = Duration::from_secs(120);
+const RETRY_EVERY: Duration = Duration::from_secs(2);
+
+enum Failure {
+    ServerClosed,
+    Lost(String),
+    Fatal(BoxErr),
+}
+
+impl<E: Into<BoxErr>> From<E> for Failure {
+    fn from(e: E) -> Self {
+        Failure::Fatal(e.into())
+    }
+}
 
 pub struct Publisher {
     pub whip_url: String,
@@ -75,6 +89,50 @@ impl Publisher {
         stop: &Arc<AtomicBool>,
         deadline: Option<Instant>,
     ) -> Result<&'static str, BoxErr> {
+        let mut resource = None;
+        let mut closed_at: Option<Instant> = None;
+        let result = loop {
+            let attempt = self.connect(&messages, &sender, stats, stop, deadline, &mut resource);
+            let was_live = stats.connected.swap(false, Ordering::Relaxed);
+            if was_live {
+                closed_at = None;
+            }
+            let reason = match attempt {
+                Ok(reason) => break Ok(reason),
+                Err(Failure::Fatal(e)) => break Err(e),
+                Err(Failure::Lost(reason)) => reason,
+                Err(Failure::ServerClosed) => {
+                    closed_at = Some(Instant::now());
+                    "the server closed the connection".to_string()
+                }
+            };
+            if closed_at.is_none_or(|at| at.elapsed() > RETRY_FOR) {
+                break Err(reason.into());
+            }
+            crate::log_warn!("{reason}, reconnecting");
+            if let Some(ended) = wait(&messages, stop, deadline, RETRY_EVERY) {
+                break ended;
+            }
+        };
+
+        if let Some(url) = resource {
+            match whip::delete_session(&url, &self.stream_key) {
+                Ok(()) => crate::log_info!("WHIP session ended"),
+                Err(e) => crate::log_warn!("{e} (the server will close the idle room)"),
+            }
+        }
+        result
+    }
+
+    fn connect(
+        &self,
+        messages: &Receiver<Msg>,
+        sender: &Sender<Msg>,
+        stats: &Stats,
+        stop: &Arc<AtomicBool>,
+        deadline: Option<Instant>,
+        resource: &mut Option<String>,
+    ) -> Result<&'static str, Failure> {
         // ICE gathering happens in the offer: bind first, add host+srflx
         // candidates, then negotiate. No trickle (server answers PATCH 405).
         // Bind to the loopback interface when the WHIP host is local,
@@ -172,32 +230,25 @@ impl Publisher {
             eprintln!("[trace] offer setup rewritten to active");
         }
 
-        let session = whip::post_offer(&self.whip_url, &self.stream_key, &offer_sdp)?;
+        let session = whip::post_offer(&self.whip_url, &self.stream_key, &offer_sdp).map_err(|e| {
+            let reason = e.to_string();
+            if reason == whip::KEY_REFUSED { Failure::Fatal(e) } else { Failure::Lost(reason) }
+        })?;
         crate::log_info!("WHIP session live: {}", session.resource_url);
+        *resource = Some(session.resource_url);
 
         // SDP role fix (offer side, above): with our offer forced to
         // `a=setup:active`, ex_webrtc answers `a=setup:passive` (DTLS
         // server) and str0m inverts that to active (DTLS client) — the
         // complementary pair instead of two clients. The answer is used
         // verbatim; no rewriting here.
-        let result = SdpAnswer::from_sdp_string(&session.answer_sdp)
-            .map_err(|e| format!("parsing WHIP answer SDP: {e}").into())
-            .and_then(|answer| {
-                rtc.sdp_api()
-                    .accept_answer(pending, answer)
-                    .map_err(|e| format!("accepting WHIP answer: {e}").into())
-            })
-            .and_then(|()| {
-                let mids = (video_mid, audio_mid);
-                self.publish(rtc, socket, local_dest, mids, messages, sender, stats, stop, deadline)
-            });
-
-        // The room exists since the POST, so it has to be closed whatever happened after it
-        match whip::delete_session(&session.resource_url, &self.stream_key) {
-            Ok(()) => crate::log_info!("WHIP session ended"),
-            Err(e) => crate::log_warn!("{e} (the server will close the idle room)"),
-        }
-        result
+        let answer = SdpAnswer::from_sdp_string(&session.answer_sdp)
+            .map_err(|e| format!("parsing WHIP answer SDP: {e}"))?;
+        rtc.sdp_api()
+            .accept_answer(pending, answer)
+            .map_err(|e| format!("accepting WHIP answer: {e}"))?;
+        let mids = (video_mid, audio_mid);
+        self.publish(rtc, socket, local_dest, mids, messages, sender.clone(), stats, stop, deadline)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -207,12 +258,12 @@ impl Publisher {
         socket: UdpSocket,
         local_dest: SocketAddr,
         (video_mid, audio_mid): (Mid, Mid),
-        messages: Receiver<Msg>,
+        messages: &Receiver<Msg>,
         sender: Sender<Msg>,
         stats: &Stats,
         stop: &Arc<AtomicBool>,
         deadline: Option<Instant>,
-    ) -> Result<&'static str, BoxErr> {
+    ) -> Result<&'static str, Failure> {
         let mut params = |mid, codec| {
             let writer = rtc.writer(mid)?;
             // Fragmenting keyframes over packets takes packetization mode 1, and openh264
@@ -269,6 +320,9 @@ impl Publisher {
                             lost_at = None;
                         }
                     }
+                    Output::Event(Event::Closed) => {
+                        return Err(Failure::ServerClosed);
+                    }
                     Output::Event(Event::KeyframeRequest(_)) => {
                         self.keyframe.store(true, Ordering::Relaxed);
                         stats.keyframe_requests.fetch_add(1, Ordering::Relaxed);
@@ -285,11 +339,11 @@ impl Publisher {
                 return Ok("duration reached");
             }
             if lost_at.is_some_and(|(since, limit)| now - since > limit) {
-                return Err(if stats.connected.load(Ordering::Relaxed) {
+                return Err(Failure::Lost(if stats.connected.load(Ordering::Relaxed) {
                     "connection to the server was lost".into()
                 } else {
                     "could not connect to the server (UDP blocked?)".into()
-                });
+                }));
             }
 
             let wait = timeout.saturating_duration_since(now).min(Duration::from_millis(100));
@@ -341,6 +395,34 @@ impl Publisher {
             }
             rtc.handle_input(Input::Timeout(Instant::now()))
                 .map_err(|e| format!("str0m timeout: {e}"))?;
+        }
+    }
+}
+
+fn wait(
+    messages: &Receiver<Msg>,
+    stop: &AtomicBool,
+    deadline: Option<Instant>,
+    time: Duration,
+) -> Option<Result<&'static str, BoxErr>> {
+    let until = Instant::now() + time;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Some(Ok("stopped"));
+        }
+        let now = Instant::now();
+        if deadline.is_some_and(|at| now >= at) {
+            return Some(Ok("duration reached"));
+        }
+        if now >= until {
+            return None;
+        }
+        match messages.recv_timeout((until - now).min(Duration::from_millis(100))) {
+            Err(RecvTimeoutError::Disconnected) | Ok(Msg::SourceEnded) => {
+                return Some(Ok("the window was closed"));
+            }
+            Ok(Msg::Failed(e)) => return Some(Err(e.into())),
+            _ => {}
         }
     }
 }
