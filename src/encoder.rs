@@ -48,6 +48,13 @@ pub struct HwEncoder {
     frames_in: u64,
 }
 
+// SAFETY: the MFT and codec API are created, used, and dropped entirely on
+// the capture thread (see capture.rs `CaptureHandler::new`); they are never
+// shared across threads. COM pointers in windows-rs are !Send by default,
+// so we assert the single-threaded ownership here.
+unsafe impl Send for HwEncoder {}
+unsafe impl Sync for HwEncoder {}
+
 impl HwEncoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, BoxErr> {
         unsafe {
