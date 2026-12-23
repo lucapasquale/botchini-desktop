@@ -1,93 +1,77 @@
 # botchini-desktop
 
-Native Windows publisher for Botchini screens. Captures **one window**
-(video + that app's audio only) and publishes it to your guild's screens
-page over WHIP — no browser tab needed, no OBS, no installer. One portable
-`.exe`: copy it anywhere and double-click.
+Native Windows app that shares **one window**, with only that app's audio, to your
+server's screens page on Botchini. No browser tab, no OBS, no installer: a single
+portable `.exe`.
 
-> **Status: spike (steps 1–2).** The WHIP publisher and the synthetic test
-> pattern work today; real window capture (`--window`) and per-app audio
-> (WASAPI process loopback) land in the next milestones. See
-> [Roadmap](#roadmap).
+## Usage
 
-## What it does
+1. On your server's screens page (`/screens/<guild_id>`), **From OBS** tab, create a
+   stream key. It is shown only once.
+2. Open `botchini-desktop.exe`, paste the key, pick a window and press
+   **Start streaming**. The key is kept in `stream-key.txt` next to the app.
+3. The stream ends when you press **Stop streaming**, close the app, or close the
+   shared window.
+
+The app is not signed, so Windows SmartScreen asks the first time: *More info → Run
+anyway*.
+
+It also works from a terminal, where every option is listed by `--help`:
+
+```powershell
+.\botchini-desktop.exe --list-windows
+.\botchini-desktop.exe --window "Minecraft"
+.\botchini-desktop.exe --pattern --duration-secs 30   # test picture and beep
+```
+
+## Limits
+
+- Windows 10 2004 or newer. The yellow capture border can only be hidden on Windows 11.
+- Exclusive fullscreen games can't be captured, use borderless. A minimized window
+  freezes on its last picture.
+- The video is up to 1080p at 30 fps (`--fps 60` is available), encoded on the CPU. The
+  resolution is set when the stream starts, and resizing the window letterboxes it.
+- File Explorer windows are shared without sound: apps opened from the desktop belong
+  to Explorer's process tree, so its audio would include Discord.
+
+## How it works
 
 ```
-window ─WGC/D3D11─▶ GPU texture ─Media Foundation HW (NVENC/QSV/AMF)─▶ H.264 ─┐
-app+children ─WASAPI process loopback─▶ PCM 48 kHz ─Opus──────────────────────┤
-                                                                                ▼
-Tray (GPUI) ── pick guild + window ──▶ str0m (WHIP) ──UDP/SRTP──▶ Botchini room
-window closed ─▶ DELETE whip ─▶ stream ends automatically
+window ─ Windows.Graphics.Capture ─▶ BGRA ─▶ I420 ─ openh264 ─▶ H.264 ─┐
+app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ────────┤
+                                                                       ▼
+                                            str0m ── WHIP + SRTP ──▶ Botchini room
 ```
 
-- **Audio from the chosen app only** (process loopback, whole process
-  tree). The user's Discord is **never** retransmitted — there is no
-  system-mix capture path in this app.
-- **Idle ~0%**: no background polling. While not publishing, the process
-  just sleeps in the tray (icon, no window); capture/audio/encoder only
-  exist during the session.
-- **Hardware encode**: Media Foundation picks NVENC/QSV/AMF on its own;
-  input is the capture's own D3D11 texture (GPU→GPU zero copy).
+| File | Role |
+|---|---|
+| `main.rs` | Command line, stream key storage |
+| `ui.rs` | The app's window |
+| `session.rs` | Starts and stops the threads of one stream |
+| `capture.rs`, `loopback.rs` | Window list, window video, app audio |
+| `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
+| `publisher.rs`, `whip.rs` | WebRTC connection and WHIP requests |
+| `pattern.rs` | Test source |
+| `mf.rs` | Media Foundation encoder, experimental (`--media-foundation`) |
+
+There is no fallback to the system's audio mix: if the app's audio can't be captured the
+stream goes on without sound, and the window says so.
 
 ## Build
 
-Requires Rust ≥ 1.89 (MSVC toolchain on Windows):
+From macOS or Linux, with `cargo`, `cmake`, `nasm` and
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) on the `PATH`:
 
-```powershell
-cargo build --release                        # publisher (pattern) + tray
-cargo build --release --features capture     # + real WGC window capture
+```sh
+scripts/build-windows.sh   # writes dist/botchini-desktop.exe
+cargo test
 ```
 
-The binary lands at `target\release\botchini-desktop.exe`. No installer,
-no admin, no extra runtime.
+## Not done yet
 
-## Usage (spike)
-
-> **Run it from a terminal, not by double-click.** The exe is a console
-> app: double-clicking it launches with no `--whip-url` and no visible
-> console, so it exits instantly and silently. Open PowerShell/Terminal
-> in the exe's folder and run the commands below. Every run also writes
-> `botchini-desktop.log` next to the exe and (by default) ships logs to
-> Loki and metrics to Prometheus — see [Observability](#observability).
-
-1. On the server page (`/screens/<guild_id>`), **From OBS** tab, create your
-   stream key (it is shown only once).
-2. Save it to `stream-key.txt` next to the `.exe` (or use `--stream-key` /
-   `BOTCHINI_STREAM_KEY`).
-3. Publish the test pattern (shows up on the page as an OBS share):
-
-```powershell
-.\botchini-desktop.exe --whip-url https://YOUR_HOST/api/whip
-```
-
-4. Capture a real window by title (requires a `--features capture` build):
-
-```powershell
-.\botchini-desktop.exe --whip-url https://YOUR_HOST/api/whip --window "Minecraft"
-.\botchini-desktop.exe --list-windows   # enumerate capturable windows
-```
-
-`--duration-secs N` stops on its own after N seconds; Ctrl-C also issues
-the WHIP session `DELETE` on the server.
-
-## Roadmap
-
-- [x] **Spike 1–2**: WHIP publisher (str0m) publishing a synthetic H.264
-  pattern with a stream key; WGC enumeration/capture compiling behind
-  `--features capture`.
-- [ ] **M2**: Media Foundation hardware encoder (frame→Annex B, PLI forces
-  keyframe) over real WGC frames.
-- [ ] **M3**: per-app audio via WASAPI process loopback → Opus; the window's
-  `on_closed` ends the session.
-- [ ] **M4**: GPUI tray UI (Discord login via browser + deep link, guild/window
-  picker, `Ctrl+Shift+B` shortcut), token in the Credential Manager.
-
-## Notes
-
-- **Exclusive** fullscreen is not captured by Windows Graphics Capture
-  (Windows limitation, same as Discord/OBS) — use *borderless*.
-- Minimum: Windows 10 1903+ (WGC by handle); per-app audio requires
-  Windows 11 (build 20348+) with a system-loopback fallback.
+- Discord login instead of the stream key
+- Hardware encoding (NVENC, QuickSync, AMF)
+- Tray icon and shortcut
 
 ## Observability
 

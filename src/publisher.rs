@@ -1,82 +1,79 @@
 //! The WebRTC publisher loop (str0m, sans-IO).
 //!
-//! Owns one UDP socket and interleaves three things on a single thread:
-//! outbound/inbound RTC traffic, inbound keyframe requests (PLI from the
-//! server becomes "encode a keyframe next"), and frame production from the
-//! [`FrameSink`]. [`run`](Publisher::run) returns when the sink says it is
-//! done (window closed), the deadline passes, or the stop flag flips — and
-//! ends the WHIP session with `DELETE` on the way out.
+//! One thread owns the connection and reacts to a single channel: encoded video and audio,
+//! incoming datagrams, and the end of the source. It ends the WHIP session with `DELETE`
+//! on the way out.
 
 use std::error::Error;
 use std::io::ErrorKind;
-use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use str0m::change::SdpAnswer;
 use str0m::format::Codec;
-use str0m::media::{Direction, MediaKind};
-use str0m::media::{MediaTime, Pt};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
+use str0m::media::{Direction, MediaKind, MediaTime, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use crate::whip;
+use crate::BoxErr;
 
-/// What the publisher pulls encoded video from. The spike's test pattern and
-/// the Windows capture both implement it; audio joins in milestone 2.
-pub trait FrameSink {
-    /// Encoded access unit in Annex-B, its presentation offset from session
-    /// start, and whether it is a keyframe. `None` = source finished.
-    fn produce(&mut self, now: Instant) -> Option<(Vec<u8>, Duration, bool)>;
-    /// PLI from a viewer: ask the source to emit a keyframe next.
-    fn request_keyframe(&mut self) {}
-    fn width(&self) -> u32;
-    fn height(&self) -> u32;
-    fn fps(&self) -> u32;
+/// Everything the publish loop reacts to, from the capture, encoder and network threads.
+pub enum Msg {
+    /// Annex-B access unit, and its time since the session epoch.
+    Video { data: Vec<u8>, pts: Duration, key: bool },
+    /// Opus packet, and its position in 48 kHz samples since the session epoch.
+    Audio { data: Vec<u8>, position: u64 },
+    /// Resolution of the stream, known once the first picture arrives.
+    VideoSize(u32, u32),
+    Datagram(Vec<u8>, SocketAddr),
+    /// The shared window is gone.
+    SourceEnded,
+    /// The video can't go on.
+    Failed(String),
 }
 
+/// How long the server gets to complete ICE and DTLS.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a lost connection gets to come back.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Publisher {
-    whip_url: String,
-    stream_key: String,
-    stun: Vec<String>,
-    frames_sent: u64,
-    keyframes_requested: u64,
-    session: Option<whip::WhipSession>,
+    pub whip_url: String,
+    pub stream_key: String,
+    pub stun: Vec<String>,
+    /// Zero of every media timestamp.
+    pub epoch: Instant,
+    /// Flipped to make the encoder start over from a keyframe.
+    pub keyframe: Arc<AtomicBool>,
+}
+
+/// Live counters of a running session.
+#[derive(Default)]
+pub struct Stats {
+    pub connected: AtomicBool,
+    pub video_frames: AtomicU64,
+    pub audio_packets: AtomicU64,
+    pub keyframe_requests: AtomicU64,
+    pub width: AtomicU32,
+    pub height: AtomicU32,
 }
 
 impl Publisher {
-    pub fn new(
-        whip_url: &str,
-        stream_key: &str,
-        stun: &[String],
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        Ok(Self {
-            whip_url: whip_url.to_owned(),
-            stream_key: stream_key.to_owned(),
-            stun: stun.to_vec(),
-            frames_sent: 0,
-            keyframes_requested: 0,
-            session: None,
-        })
-    }
-
-    pub fn frames_sent(&self) -> u64 {
-        self.frames_sent
-    }
-    pub fn keyframes_requested(&self) -> u64 {
-        self.keyframes_requested
-    }
-
-    /// Publish until the sink ends, the deadline passes, or `stop` flips.
-    /// Performs the WHIP handshake synchronously first.
+    /// Publishes until the source ends, the deadline passes, or `stop` flips, and ends the
+    /// WHIP session on the way out. Returns why it stopped.
     pub fn run(
-        &mut self,
-        source: &mut dyn FrameSink,
-        stop: Arc<AtomicBool>,
+        &self,
+        messages: Receiver<Msg>,
+        sender: Sender<Msg>,
+        stats: &Stats,
+        stop: &Arc<AtomicBool>,
         deadline: Option<Instant>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let fps = source.fps().max(1);
-
+    ) -> Result<&'static str, BoxErr> {
         // ICE gathering happens in the offer: bind first, add host+srflx
         // candidates, then negotiate. No trickle (server answers PATCH 405).
         // Bind to the loopback interface when the WHIP host is local,
@@ -116,8 +113,9 @@ impl Publisher {
 
         let mut rtc = RtcConfig::new()
             .set_dtls_cert(dtls_cert)
+            .clear_codecs()
             .enable_h264(true)
-            .enable_opus(false, false)
+            .enable_opus(true, false)
             .build(Instant::now());
 
         // The address we declare to str0m as the local destination of
@@ -150,19 +148,19 @@ impl Publisher {
                 Ok(Some(c)) => {
                     let _ = rtc.add_local_candidate(c);
                 }
-                Ok(None) => eprintln!("warning: no srflx candidate via {stun}"),
-                Err(e) => eprintln!("warning: STUN {stun} failed: {e}"),
+                Ok(None) => crate::log_warn!("no srflx candidate via {stun}"),
+                Err(e) => crate::log_warn!("STUN {stun} failed: {e}"),
             }
         }
 
         let mut changes = rtc.sdp_api();
-        let mid = changes.add_media(
-            MediaKind::Video,
-            Direction::SendOnly,
-            Some("botchini-desktop".into()),
-            Some("botchini-desktop".into()),
-            None,
-        );
+        // One stream keeps both in sync, but each track needs its own id
+        let mut add = |kind, track: &str| {
+            let stream = Some("botchini-desktop".to_string());
+            changes.add_media(kind, Direction::SendOnly, stream, Some(track.to_string()), None)
+        };
+        let audio_mid = add(MediaKind::Audio, "audio");
+        let video_mid = add(MediaKind::Video, "video");
 
         let (offer, pending) = changes
             .apply()
@@ -181,190 +179,206 @@ impl Publisher {
         // server) and str0m inverts that to active (DTLS client) — the
         // complementary pair instead of two clients. The answer is used
         // verbatim; no rewriting here.
-        let answer = SdpAnswer::from_sdp_string(&session.answer_sdp)
-            .map_err(|e| format!("parsing WHIP answer SDP: {e}"))?;
-        rtc.sdp_api()
-            .accept_answer(pending, answer)
-            .map_err(|e| {
-                let shown: String = session.answer_sdp.chars().take(600).collect();
-                format!("accepting WHIP answer: {e}\n--- answer (first 600 chars) ---\n{shown}")
-            })?;
+        let result = SdpAnswer::from_sdp_string(&session.answer_sdp)
+            .map_err(|e| format!("parsing WHIP answer SDP: {e}").into())
+            .and_then(|answer| {
+                rtc.sdp_api()
+                    .accept_answer(pending, answer)
+                    .map_err(|e| format!("accepting WHIP answer: {e}").into())
+            })
+            .and_then(|()| {
+                let mids = (video_mid, audio_mid);
+                self.publish(rtc, socket, local_dest, mids, messages, sender, stats, stop, deadline)
+            });
 
-        let answer_sdp_owned = session.answer_sdp.clone();
-        self.session = Some(session);
-
-        // Payload type + clock for H.264 from the negotiated params.
-        let (video_pt, video_freq) = {
-            let w = rtc.writer(mid).ok_or("writer missing after negotiation")?;
-            let p = w
-                .payload_params()
-                .find(|p| p.spec().codec == Codec::H264)
-                .ok_or("server did not negotiate H.264")?;
-            (p.pt(), p.spec().clock_rate)
-        };
-
-        let started = Instant::now();
-        let frame_dur = Duration::from_secs_f64(1.0 / fps as f64);
-        let mut next_frame_at = started;
-        let mut frame_index: u64 = 0;
-        let mut connected = false;
-        let dtls_active = Arc::new(AtomicBool::new(false));
-        {
-            let sdp = &answer_sdp_owned;
-            if sdp.contains("a=setup:active") { dtls_active.store(true, Ordering::Relaxed); }
-            if std::env::var("BD_TRACE").is_ok() {
-                let setup_line = sdp.lines().find(|l| l.contains("a=setup:")).unwrap_or("(none)");
-                eprintln!("[trace] answer setup line: {} -> str0m role: {}", setup_line.trim(), if dtls_active.load(Ordering::Relaxed) { "passive (invert active)" } else { "active" });
-            }
+        // The room exists since the POST, so it has to be closed whatever happened after it
+        match whip::delete_session(&session.resource_url, &self.stream_key) {
+            Ok(()) => crate::log_info!("WHIP session ended"),
+            Err(e) => crate::log_warn!("{e} (the server will close the idle room)"),
         }
-        let mut buf = vec![0u8; 2048];
-
-        let result = 'outer: loop {
-            if stop.load(Ordering::Relaxed) {
-                crate::log_info!("stop requested");
-                break 'outer Ok(());
-            }
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    crate::log_info!("duration reached");
-                    break 'outer Ok(());
-                }
-            }
-
-            // Drain str0m outputs first (sockets, events), non-blocking.
-            let mut disconnected = false;
-            loop {
-                match rtc.poll_output() {
-                    Ok(Output::Transmit(t)) => {
-                        if std::env::var("BD_TRACE").is_ok() {
-                            eprintln!("[tx] {} bytes -> {} first={:02x} {}", t.contents.len(), t.destination, t.contents.first().copied().unwrap_or(0), stun_summary(&t.contents));
-                            if t.contents.first() == Some(&22) {
-                                eprintln!("[tx-dtls] {}", hex_dump(&t.contents));
-                            }
-                        }
-                        // str0m can emit a transmit to an IPv6 destination on
-                        // a v4 socket (or a 0.0.0.0 placeholder) — skip those
-                        // instead of dying; the v4 pair carries the session.
-                        let _ = socket.send_to(&t.contents, t.destination);
-                    }
-                    Ok(Output::Event(Event::Connected)) => {
-                        eprintln!("[trace] Event::Connected  dtls_active={}", dtls_active.load(Ordering::Relaxed));
-                        if !connected {
-                            connected = true;
-                            crate::log_info!("ICE connected");
-                        }
-                    }
-                    Ok(Output::Event(Event::IceConnectionStateChange(
-                        IceConnectionState::Disconnected,
-                    ))) => {
-                        disconnected = true;
-                        break;
-                    }
-                    Ok(Output::Event(Event::KeyframeRequest(req))) => {
-                        source.request_keyframe();
-                        eprintln!("[trace] KeyframeRequest");
-                        if req.mid == mid {
-                            self.keyframes_requested += 1;
-                        }
-                    }
-                    Ok(Output::Event(_)) => {}
-                    Ok(Output::Timeout(_)) => break,
-                    Err(e) => break 'outer Err(Box::<dyn Error + Send + Sync>::from(format!("str0m poll: {e}"))),
-                }
-            }
-            if disconnected {
-                crate::log_warn!("ICE disconnected — ending publish");
-                break 'outer Ok(());
-            }
-
-            // Produce a frame when due (str0m drops writes before Connected).
-            let now = Instant::now();
-            if connected && now >= next_frame_at {
-                match source.produce(now) {
-                    Some((data, pts, _is_key)) => {
-                        // Capture returns `Some(empty)` while its encoder
-                        // primes (no AU yet) — skip the tick instead of
-                        // publishing a zero-length frame.
-                        if data.is_empty() {
-                            next_frame_at = now + frame_dur;
-                        } else {
-                            let rtp_time = MediaTime::new(
-                                (pts.as_secs_f64() * video_freq.get() as f64) as u64,
-                                video_freq,
-                            );
-                            let w = rtc.writer(mid).ok_or("writer gone")?;
-                            w.write(video_pt, now, rtp_time, Arc::<[u8]>::from(data))
-                                .map_err(|e| format!("write frame: {e}"))?;
-                            self.frames_sent += 1;
-                            frame_index += 1;
-                            next_frame_at = started + frame_dur * (frame_index as u32 + 1);
-                            if next_frame_at <= now {
-                                next_frame_at = now + frame_dur;
-                            }
-                        }
-                    }
-                    None => {
-                        crate::log_info!("frame source finished (window closed)");
-                        break 'outer Ok(());
-                    }
-                }
-            }
-
-            // Wait for UDP input or the next str0m timeout, whichever first.
-            let timeout = match rtc.poll_output() {
-                Ok(Output::Timeout(t)) => {
-                    let d = t.saturating_duration_since(Instant::now());
-                    let until_frame = next_frame_at.saturating_duration_since(Instant::now());
-                    d.min(until_frame).max(Duration::from_millis(1))
-                }
-                Ok(Output::Transmit(t)) => {
-                    let _ = socket.send_to(&t.contents, t.destination);
-                    continue 'outer;
-                }
-                Ok(Output::Event(_)) => continue 'outer,
-                Err(e) => break 'outer Err(Box::<dyn Error + Send + Sync>::from(format!("str0m poll: {e}"))),
-            };
-            socket.set_read_timeout(Some(timeout))?;
-            match socket.recv_from(&mut buf) {
-                Ok((n, src)) => {
-                    if std::env::var("BD_TRACE").is_ok() {
-                        eprintln!("[rx] {} bytes from {} first={:02x} dtls_active={} {}", n, src, buf.first().copied().unwrap_or(0), dtls_active.load(Ordering::Relaxed), stun_summary(&buf[..n]));
-                    }
-                    let contents = str0m::net::DatagramRecv::try_from(&buf[..n])
-                        .map_err(|e| format!("datagram parse: {e}"))?;
-                    rtc.handle_input(Input::Receive(
-                        Instant::now(),
-                        str0m::net::Receive {
-                            proto: str0m::net::Protocol::Udp,
-                            source: src,
-                            destination: local_dest,
-                            contents,
-                        },
-                    ))
-                    .map_err(|e| format!("str0m input: {e}"))?;
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    rtc.handle_input(Input::Timeout(Instant::now()))
-                        .map_err(|e| format!("str0m timeout: {e}"))?;
-                }
-                Err(e) => break 'outer Err(Box::new(e)),
-            }
-        };
-
-        self.end_session();
         result
     }
 
-    fn end_session(&mut self) {
-        if let Some(s) = self.session.take() {
-            match whip::delete_session(&s.resource_url, &self.stream_key) {
-                Ok(()) => eprintln!("WHIP session ended (DELETE {})", s.resource_url),
-                Err(e) => eprintln!("warning: {e} (server will idle the room out)"),
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &self,
+        mut rtc: Rtc,
+        socket: UdpSocket,
+        local_dest: SocketAddr,
+        (video_mid, audio_mid): (Mid, Mid),
+        messages: Receiver<Msg>,
+        sender: Sender<Msg>,
+        stats: &Stats,
+        stop: &Arc<AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<&'static str, BoxErr> {
+        let mut params = |mid, codec| {
+            let writer = rtc.writer(mid)?;
+            // Fragmenting keyframes over packets takes packetization mode 1, and openh264
+            // encodes baseline
+            let found = writer.payload_params().filter(|p| p.spec().codec == codec).max_by_key(|p| {
+                let format = p.spec().format;
+                (format.packetization_mode == Some(1), format.profile_level_id == Some(0x42e01f))
+            });
+            found.map(|p| (p.pt(), p.spec().clock_rate))
+        };
+        let (video_pt, video_freq) =
+            params(video_mid, Codec::H264).ok_or("server did not negotiate H.264")?;
+        let audio = params(audio_mid, Codec::Opus);
+        if audio.is_none() {
+            crate::log_warn!("server did not negotiate Opus, publishing without audio");
+        }
+
+        let closing = Arc::new(AtomicBool::new(false));
+        let receiver = spawn_receiver(socket.try_clone()?, sender, closing.clone())?;
+        let _guard = scopeguard(|| {
+            closing.store(true, Ordering::Relaxed);
+            let _ = receiver.join();
+        });
+
+        let trace = std::env::var("BD_TRACE").is_ok();
+        // Video only makes sense to the server from a keyframe on
+        let mut started = false;
+        let mut lost_at = Some((Instant::now(), CONNECT_TIMEOUT));
+
+        loop {
+            // str0m has to be drained after every input, until it only has a timeout left
+            let timeout = loop {
+                match rtc.poll_output().map_err(|e| format!("str0m poll: {e}"))? {
+                    Output::Timeout(at) => break at,
+                    Output::Transmit(t) => {
+                        if trace {
+                            eprintln!("[tx] {} bytes -> {} {}", t.contents.len(), t.destination, stun_summary(&t.contents));
+                        }
+                        // An IPv6 destination can't be reached from a v4 socket, and the v4
+                        // pair carries the session anyway
+                        let _ = socket.send_to(&t.contents, t.destination);
+                    }
+                    Output::Event(Event::Connected) => {
+                        crate::log_info!("connected to the server");
+                        stats.connected.store(true, Ordering::Relaxed);
+                        self.keyframe.store(true, Ordering::Relaxed);
+                        lost_at = None;
+                    }
+                    Output::Event(Event::IceConnectionStateChange(state)) => {
+                        crate::log_info!("ICE {state:?}");
+                        if state == IceConnectionState::Disconnected {
+                            lost_at = Some((Instant::now(), RECONNECT_TIMEOUT));
+                        } else if stats.connected.load(Ordering::Relaxed) {
+                            lost_at = None;
+                        }
+                    }
+                    Output::Event(Event::KeyframeRequest(_)) => {
+                        self.keyframe.store(true, Ordering::Relaxed);
+                        stats.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Output::Event(_) => {}
+                }
+            };
+
+            if stop.load(Ordering::Relaxed) {
+                return Ok("stopped");
             }
+            let now = Instant::now();
+            if deadline.is_some_and(|at| now >= at) {
+                return Ok("duration reached");
+            }
+            if lost_at.is_some_and(|(since, limit)| now - since > limit) {
+                return Err(if stats.connected.load(Ordering::Relaxed) {
+                    "connection to the server was lost".into()
+                } else {
+                    "could not connect to the server (UDP blocked?)".into()
+                });
+            }
+
+            let wait = timeout.saturating_duration_since(now).min(Duration::from_millis(100));
+            match messages.recv_timeout(wait) {
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) | Ok(Msg::SourceEnded) => {
+                    return Ok("the window was closed");
+                }
+                Ok(Msg::Failed(e)) => return Err(e.into()),
+                Ok(Msg::VideoSize(width, height)) => {
+                    stats.width.store(width, Ordering::Relaxed);
+                    stats.height.store(height, Ordering::Relaxed);
+                }
+                Ok(Msg::Datagram(data, source)) => {
+                    if trace {
+                        eprintln!("[rx] {} bytes from {source} {}", data.len(), stun_summary(&data));
+                    }
+                    // Anyone can send to this port: what isn't WebRTC is ignored
+                    if let Ok(contents) = data.as_slice().try_into() {
+                        let receive = Receive { proto: Protocol::Udp, source, destination: local_dest, contents };
+                        rtc.handle_input(Input::Receive(Instant::now(), receive))
+                            .map_err(|e| format!("str0m input: {e}"))?;
+                        continue;
+                    }
+                }
+                Ok(Msg::Video { data, pts, key }) => {
+                    if stats.connected.load(Ordering::Relaxed) && (started || key) {
+                        started = true;
+                        let time = MediaTime::new((pts.as_secs_f64() * video_freq.get() as f64) as u64, video_freq);
+                        rtc.writer(video_mid)
+                            .ok_or("video writer gone")?
+                            .write(video_pt, self.epoch + pts, time, Arc::<[u8]>::from(data))
+                            .map_err(|e| format!("write video: {e}"))?;
+                        stats.video_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(Msg::Audio { data, position }) => {
+                    if let Some((pt, freq)) = audio.filter(|_| stats.connected.load(Ordering::Relaxed)) {
+                        let wallclock = self.epoch + Duration::from_secs_f64(position as f64 / 48_000.0);
+                        rtc.writer(audio_mid)
+                            .ok_or("audio writer gone")?
+                            .write(pt, wallclock, MediaTime::new(position, freq), Arc::<[u8]>::from(data))
+                            .map_err(|e| format!("write audio: {e}"))?;
+                        stats.audio_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            rtc.handle_input(Input::Timeout(Instant::now()))
+                .map_err(|e| format!("str0m timeout: {e}"))?;
         }
     }
 }
 
+/// Runs `f` when dropped.
+fn scopeguard<F: FnOnce()>(f: F) -> impl Drop {
+    struct Guard<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for Guard<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+    Guard(Some(f))
+}
+
+/// Forwards incoming datagrams to the publish loop, so it can wait on a single channel.
+fn spawn_receiver(
+    socket: UdpSocket,
+    out: Sender<Msg>,
+    stop: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, BoxErr> {
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+    Ok(std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !stop.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buf) {
+                Ok((n, source)) => {
+                    if out.send(Msg::Datagram(buf[..n].to_vec(), source)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                // Windows reports the ICMP errors of earlier sends here, which are normal
+                // while ICE probes unreachable candidates
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }))
+}
 
 /// The local interface address used to reach the default route (a UDP
 /// "connect" to a public resolver doesn't send anything, it just asks the
@@ -376,16 +390,6 @@ fn outbound_addr() -> Option<std::net::IpAddr> {
 }
 
 
-
-/// Hex dump helper for BD_TRACE on DTLS records.
-fn hex_dump(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 3);
-    for (i, x) in b.iter().enumerate() {
-        if i > 0 { s.push(' '); }
-        s.push_str(&format!("{x:02x}"));
-    }
-    s
-}
 
 /// BD_TRACE: one-line STUN attribute summary for a received datagram —
 /// type, username value, and which attributes are present. Lets us tell
@@ -536,7 +540,3 @@ fn srflx_candidate(
         None => Ok(None),
     }
 }
-
-// Referenced to pin the negotiated PT type in signatures.
-#[allow(dead_code)]
-fn _pt_type(_: Pt) {}

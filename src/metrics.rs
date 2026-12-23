@@ -22,23 +22,31 @@
 //! * `botchini_desktop_bitrate_kbps{host,source}` — configured target
 //! * `botchini_desktop_uptime_seconds{host}` — process lifetime
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::session::Session;
+use crate::video::VideoConfig;
 use crate::logger::{resolve_endpoint, DEFAULT_PROM_ENDPOINT, SERVICE};
 
+/// Snapshot of what is being published.
 #[derive(Default, Clone)]
-pub struct SessionStats {
-    pub frames_sent: u64,
-    pub keyframes_requested: u64,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub bitrate_kbps: u32,
-    pub source: String,
-    pub streaming: bool,
+struct SessionStats {
+    frames_sent: u64,
+    keyframes_requested: u64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    source: String,
+    streaming: bool,
+}
+
+struct Current {
+    session: Arc<Session>,
+    source: &'static str,
+    video: VideoConfig,
 }
 
 pub struct Metrics {
@@ -46,8 +54,7 @@ pub struct Metrics {
     headers: Vec<(String, String)>,
     host: String,
     started: Instant,
-    stats: Mutex<SessionStats>,
-    stop: Arc<AtomicBool>,
+    current: Mutex<Option<Current>>,
 }
 
 static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
@@ -73,21 +80,20 @@ impl Metrics {
             headers,
             host: hostname(),
             started: Instant::now(),
-            stats: Mutex::new(SessionStats::default()),
-            stop: Arc::new(AtomicBool::new(false)),
+            current: Mutex::new(None),
         });
         let _ = METRICS.set(metrics.clone());
 
         if metrics.endpoint.is_some() {
             let m = metrics.clone();
-            let stop = metrics.stop.clone();
             std::thread::spawn(move || {
                 // 15 s matches the server's Alloy scrape cadence.
-                while !stop.load(Ordering::Relaxed) {
+                loop {
                     std::thread::sleep(Duration::from_secs(15));
-                    m.push();
+                    if m.current.lock().unwrap().is_some() {
+                        m.push(true);
+                    }
                 }
-                m.push();
             });
         }
         metrics
@@ -97,19 +103,35 @@ impl Metrics {
         METRICS.get().cloned()
     }
 
-    pub fn set_stats<F: FnOnce(&mut SessionStats)>(&self, f: F) {
-        if let Ok(mut s) = self.stats.lock() {
-            f(&mut s);
+    pub fn start_session(&self, session: Arc<Session>, source: &'static str, video: VideoConfig) {
+        *self.current.lock().unwrap() = Some(Current { session, source, video });
+    }
+
+    /// Reports the final numbers, with an explicit "not streaming".
+    pub fn end_session(&self) {
+        self.push(false);
+        *self.current.lock().unwrap() = None;
+    }
+
+    fn stats(&self, streaming: bool) -> SessionStats {
+        let current = self.current.lock().unwrap();
+        let Some(Current { session, source, video }) = &*current else { return SessionStats::default() };
+        let stats = &session.stats;
+        SessionStats {
+            frames_sent: stats.video_frames.load(Ordering::Relaxed),
+            keyframes_requested: stats.keyframe_requests.load(Ordering::Relaxed),
+            width: stats.width.load(Ordering::Relaxed),
+            height: stats.height.load(Ordering::Relaxed),
+            fps: video.fps,
+            bitrate_kbps: video.bitrate_kbps,
+            source: source.to_string(),
+            streaming,
         }
     }
 
-    pub fn stats(&self) -> SessionStats {
-        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
-    }
-
-    pub fn push(&self) {
+    fn push(&self, streaming: bool) {
         let Some(endpoint) = self.endpoint.clone() else { return };
-        let body = remote_write_body(&self.host, &self.stats(), self.started);
+        let body = remote_write_body(&self.host, &self.stats(streaming), self.started);
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(8)))
@@ -123,11 +145,6 @@ impl Metrics {
             .header("Content-Encoding", "snappy")
             .header("X-Prometheus-Remote-Write-Version", "0.1.0")
             .send(body);
-    }
-
-    pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.push();
     }
 }
 
