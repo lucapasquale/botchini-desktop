@@ -1,12 +1,15 @@
-[target.x86_64-pc-windows-gnu]
-linker = "/home/hermes/.local/bin/x86_64-w64-mingw32-gcc"
-ar = "/home/hermes/.local/opt/mingw-real-root/usr/bin/x86_64-w64-mingw32-ar"
-rustflags = ["-C", "target-feature=+crt-static"]
+# Windows cross-build with llvm-mingw (https://github.com/mstorsjo/llvm-mingw) on PATH.
+# The C runtime is linked statically, so the .exe needs nothing installed.
+# See scripts/build-windows.sh.
+[target.x86_64-pc-windows-gnullvm]
+linker = "x86_64-w64-mingw32-clang"
+ar = "x86_64-w64-mingw32-ar"
+# The C++ runtime is named explicitly because the default is the shared libc++.dll, which
+# only exists where llvm-mingw is installed.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-l:libc++.a"]
 
 [env]
-CC_x86_64_pc_windows_gnu = "/home/hermes/.local/bin/x86_64-w64-mingw32-gcc"
-CXX_x86_64_pc_windows_gnu = "/home/hermes/.local/opt/mingw-real-root/usr/bin/x86_64-w64-mingw32-g++-posix"
-AR_x86_64_pc_windows_gnu = "/home/hermes/.local/opt/mingw-real-root/usr/bin/x86_64-w64-mingw32-ar"
-PATH = { value = "/home/hermes/.local/bin:/home/hermes/.cargo/bin:/usr/local/bin:/usr/bin:/bin", force = true }
-C_INCLUDE_PATH = "/home/hermes/.local/opt/mingw-real-root/usr/x86_64-w64-mingw32/include"
-CPLUS_INCLUDE_PATH = "/home/hermes/.local/opt/mingw-real-root/usr/x86_64-w64-mingw32/include"
+CC_x86_64_pc_windows_gnullvm = "x86_64-w64-mingw32-clang"
+CXX_x86_64_pc_windows_gnullvm = "x86_64-w64-mingw32-clang++"
+AR_x86_64_pc_windows_gnullvm = "x86_64-w64-mingw32-ar"
+CXXSTDLIB_x86_64_pc_windows_gnullvm = ""

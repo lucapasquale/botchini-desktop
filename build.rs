@@ -1,8 +1,10 @@
+use embed_manifest::{embed_manifest, manifest::DpiAwareness, new_manifest};
+
 fn main() {
-    // No link-arg workaround anymore: the Windows cross-build links with
-    // real mingw GCC (crt-static), which does not need
-    // --allow-multiple-definition. That flag was for the old zig-cc path
-    // (compiler_rt duplicate); passing it to lld mangled relocations and
-    // the exe crashed at startup with an access violation in .idata.
-    let _ = std::env::var("TARGET").unwrap_or_default();
+    // Themed controls, and real pixels instead of a blurry upscale on scaled displays
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        embed_manifest(new_manifest("Botchini.Desktop").dpi_awareness(DpiAwareness::System))
+            .expect("embedding the manifest");
+    }
+    println!("cargo:rerun-if-changed=build.rs");
 }

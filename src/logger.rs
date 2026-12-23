@@ -73,7 +73,6 @@ pub struct Logger {
     file: Option<std::path::PathBuf>,
     /// Set once the flusher thread should stop (process exit flush).
     stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Endpoint resolution: explicit arg > env > production default.
@@ -157,7 +156,6 @@ impl Logger {
             labels,
             file: default_log_file(),
             stop: Arc::new(AtomicBool::new(false)),
-            handle: None,
         });
         let _ = LOGGER.set(logger.clone());
 
@@ -171,11 +169,11 @@ impl Logger {
                     let due = last.elapsed() >= Duration::from_secs(5)
                         || flush_logger.buffer.lock().map(|b| b.len() >= 100).unwrap_or(false);
                     if due {
-                        flush_logger.flushNow();
+                        flush_logger.flush_now();
                         last = Instant::now();
                     }
                 }
-                flush_logger.flushNow();
+                flush_logger.flush_now();
             });
             // Intentionally leaked JoinHandle: flusher is daemon-like;
             // shutdown flips the stop flag and flushes synchronously.
@@ -214,7 +212,7 @@ impl Logger {
         }
     }
 
-    fn flushNow(&self) {
+    fn flush_now(&self) {
         let Some(endpoint) = self.endpoint.clone() else { return };
         let entries: Vec<Entry> = {
             let Ok(mut buf) = self.buffer.lock() else { return };
@@ -251,7 +249,7 @@ impl Logger {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.flushNow();
+        self.flush_now();
     }
 }
 

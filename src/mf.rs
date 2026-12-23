@@ -2,8 +2,7 @@
 //!
 //! Primary: Media Foundation hardware MFTs (NVENC / QuickSync / AMF,
 //! whichever the OS sorts first) via `MFTEnumEx(HARDWARE|SORTANDFILTER)`,
-//! falling back to the inbox software MFT. Input is an NV12 `IMFSample`
-//! built from the captured frame (BGRA→NV12 happens in `capture.rs`);
+//! falling back to the inbox software MFT. Input is an NV12 `IMFSample`;
 //! output is collected as Annex-B access units. PLI/keyframe requests
 //! become `CODECAPI_AVEncVideoForceKeyFrame` via `ICodecAPI::SetValue`.
 //!
@@ -13,18 +12,14 @@
 //! Async MFTs (`MF_TRANSFORM_ASYNC`) are rejected up front — driving the
 //! event queue is a later milestone.
 //!
-//! If MF cannot be initialized at all (common on VMs and machines without
-//! a usable encoder), the caller falls back to the pure-Rust openh264
-//! encoder so capture still publishes — see `create_encoder`.
+//! Opt-in (`--media-foundation`) and unproven: it has not run on a real GPU yet. Vendor
+//! MFTs are usually async, so most machines end up on the inbox software MFT or openh264.
 
-#![cfg(all(windows, feature = "capture"))]
-
-use std::error::Error;
 use std::time::Duration;
 
 use windows::core::Interface;
 use windows::Win32::Media::MediaFoundation::{
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup,
     MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_EVENT_FLAG_NO_WAIT, MFTEnumEx, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
@@ -37,118 +32,19 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Variant::VARIANT;
 
-type BoxErr = Box<dyn Error + Send + Sync>;
+use crate::image::I420;
+use crate::BoxErr;
 
 fn err<T>(msg: impl Into<String>) -> Result<T, BoxErr> {
     Err(msg.into().into())
 }
 
-/// One encoded access unit (Annex-B bytes).
-pub struct AnnexB(pub Vec<u8>);
-
-enum Backend {
-    Mf(Box<MfEncoder>),
-    Sw(SwEncoder),
-}
-
-pub struct HwEncoder {
-    backend: Backend,
-    width: u32,
-    height: u32,
-    fps: u32,
-    frame_duration: Duration,
-}
-
-/// Create the encoder for the capture size: hardware MF first, then the
-/// inbox software MFT, then pure-Rust openh264. Never fails for lack of a
-/// hardware encoder — the caller gets *some* encoder or a real error.
-pub fn create_encoder(
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate_bps: u32,
-) -> Result<HwEncoder, BoxErr> {
-    match MfEncoder::new(width, height, fps, bitrate_bps) {
-        Ok(mf) => {
-            crate::log_info!("[mf] hardware encoder selected: {}", mf.transform_name);
-            Ok(HwEncoder {
-                backend: Backend::Mf(Box::new(mf)),
-                width,
-                height,
-                fps,
-                frame_duration: frame_dur(fps),
-            })
-        }
-        Err(e) => {
-            crate::log_warn!(
-                "[mf] Media Foundation unavailable ({e}); falling back to software openh264"
-            );
-            Ok(HwEncoder {
-                backend: Backend::Sw(SwEncoder::new(width, height, fps, bitrate_bps)?),
-                width,
-                height,
-                fps,
-                frame_duration: frame_dur(fps),
-            })
-        }
-    }
-}
-
-fn frame_dur(fps: u32) -> Duration {
-    if fps == 0 {
-        Duration::from_millis(33)
-    } else {
-        Duration::from_secs_f64(1.0 / fps as f64)
-    }
-}
-
-impl HwEncoder {
-    pub fn request_keyframe(&mut self) {
-        match &mut self.backend {
-            Backend::Mf(mf) => mf.request_keyframe(),
-            Backend::Sw(sw) => sw.request_keyframe(),
-        }
-    }
-
-    /// Encode one NV12 frame (contiguous, row-pitch = width).
-    /// Returns the access units this input produced (may be empty while
-    /// the encoder primes).
-    pub fn encode_nv12(&mut self, nv12: &[u8], pts: Duration) -> Result<Vec<AnnexB>, BoxErr> {
-        match &mut self.backend {
-            Backend::Mf(mf) => mf.encode_nv12(nv12, pts, self.frame_duration),
-            Backend::Sw(sw) => sw.encode_nv12(nv12, pts),
-        }
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-    pub fn fps(&self) -> u32 {
-        self.fps
-    }
-}
-
-/// Idle-friendly: MFStartup/MFShutdown pairs are process-lifetime; the
-/// caller creates the encoder only while publishing.
-pub fn shutdown_mf() {
-    unsafe {
-        let _ = MFShutdown();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Media Foundation backend
-// ---------------------------------------------------------------------------
-
-struct MfEncoder {
+pub struct MfEncoder {
     transform: IMFTransform,
     codec_api: Option<ICodecAPI>,
     transform_name: String,
     force_keyframe: bool,
-    frames_in: u64,
+    frame_duration: Duration,
 }
 
 // SAFETY: the MFT, codec API, and any pre-allocated output buffers are
@@ -160,7 +56,7 @@ unsafe impl Send for MfEncoder {}
 unsafe impl Sync for MfEncoder {}
 
 impl MfEncoder {
-    fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, BoxErr> {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, BoxErr> {
         unsafe {
             MFStartup(0x0002_0070, 0).map_err(|e| format!("MFStartup: {e}"))?;
         }
@@ -172,14 +68,14 @@ impl MfEncoder {
             codec_api,
             transform_name: name,
             force_keyframe: true,
-            frames_in: 0,
+            frame_duration: Duration::from_secs(1) / fps.max(1),
         };
         enc.configure(width, height, fps, bitrate_bps)?;
         // The synchronous ProcessInput/ProcessOutput contract below does
         // not drive the async event queue; refuse async MFTs loudly so we
         // never silently stall instead of erroring out to the fallback.
         if enc.is_async() {
-            return err("selected MFT is async (MF_TRANSFORM_ASYNC); not supported yet");
+            return err("selected MFT is async, not supported yet");
         }
         Ok(enc)
     }
@@ -189,10 +85,6 @@ impl MfEncoder {
             Ok(attrs) => matches!(unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }, Ok(v) if v != 0),
             Err(_) => false,
         }
-    }
-
-    fn request_keyframe(&mut self) {
-        self.force_keyframe = true;
     }
 
     fn force_keyframe_now(&mut self) {
@@ -226,7 +118,6 @@ impl MfEncoder {
             in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             in_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?; // progressive
             in_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
-            self.transform.SetInputType(0, &in_type, 0)?;
 
             let out_type: IMFMediaType = MFCreateMediaType()?;
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -241,32 +132,44 @@ impl MfEncoder {
             out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
             // eAVEncH264VProfile_Base = 66
             out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
+            // Encoders refuse an input type until the output type is set
             self.transform.SetOutputType(0, &out_type, 0)?;
+            self.transform.SetInputType(0, &in_type, 0)?;
         }
         Ok(())
     }
 
-    fn encode_nv12(
-        &mut self,
-        nv12: &[u8],
-        pts: Duration,
-        frame_duration: Duration,
-    ) -> Result<Vec<AnnexB>, BoxErr> {
+    pub fn name(&self) -> &str {
+        &self.transform_name
+    }
+
+    pub fn encode(&mut self, image: &I420, pts: Duration, force_key: bool) -> Result<Vec<(Vec<u8>, bool)>, BoxErr> {
+        self.force_keyframe |= force_key;
+        let (y, u, v) = image.planes();
+        let mut nv12 = y.to_vec();
+        nv12.extend(u.iter().zip(v).flat_map(|(&u, &v)| [u, v]));
+        let frames = self.encode_nv12(&nv12, pts)?;
+        Ok(frames.into_iter().map(|data| {
+            let key = data.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 5);
+            (data, key)
+        }).collect())
+    }
+
+    fn encode_nv12(&mut self, nv12: &[u8], pts: Duration) -> Result<Vec<Vec<u8>>, BoxErr> {
         if self.force_keyframe {
             self.force_keyframe_now();
             self.force_keyframe = false;
         }
-        let sample = make_sample(nv12, pts, frame_duration)?;
+        let sample = make_sample(nv12, pts, self.frame_duration)?;
         unsafe {
             self.transform
                 .ProcessInput(0, &sample, 0)
                 .map_err(|e| format!("ProcessInput: {e}"))?;
         }
-        self.frames_in += 1;
         self.drain_outputs()
     }
 
-    fn drain_outputs(&mut self) -> Result<Vec<AnnexB>, BoxErr> {
+    fn drain_outputs(&mut self) -> Result<Vec<Vec<u8>>, BoxErr> {
         let mut out_frames = Vec::new();
         // Suggested output size. Some MFTs report PROVIDES_SAMPLES; for
         // those the MFT fills pSample itself and we only read it back.
@@ -317,7 +220,7 @@ impl MfEncoder {
             match got {
                 Some(s) => {
                     if let Some(bytes) = sample_bytes(&s)? {
-                        out_frames.push(AnnexB(bytes));
+                        out_frames.push(bytes);
                     }
                 }
                 None => break,
@@ -473,8 +376,9 @@ fn make_sample(
 
         let sample: IMFSample = MFCreateSample()?;
         sample.AddBuffer(&buffer)?;
-        sample.SetSampleTime(pts.as_nanos() as i64)?;
-        sample.SetSampleDuration(frame_duration.as_nanos() as i64)?;
+        // Media Foundation counts in units of 100 ns
+        sample.SetSampleTime((pts.as_nanos() / 100) as i64)?;
+        sample.SetSampleDuration((frame_duration.as_nanos() / 100) as i64)?;
         Ok(sample)
     }
 }
@@ -504,62 +408,5 @@ fn sample_bytes(sample: &IMFSample) -> Result<Option<Vec<u8>>, BoxErr> {
         let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
         buffer.Unlock()?;
         Ok(Some(bytes))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Software fallback (pure-Rust openh264) — same NV12 in, Annex-B out.
-// ---------------------------------------------------------------------------
-
-struct SwEncoder {
-    encoder: openh264::encoder::Encoder,
-    width: u32,
-    height: u32,
-    force_keyframe: bool,
-}
-
-impl SwEncoder {
-    fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, BoxErr> {
-        use openh264::encoder::{BitRate, EncoderConfig, IntraFramePeriod, UsageType};
-        let api = openh264::OpenH264API::from_source();
-        let cfg = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(bitrate_bps))
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1)))
-            .usage_type(UsageType::ScreenContentRealTime);
-        Ok(Self {
-            encoder: openh264::encoder::Encoder::with_api_config(api, cfg)
-                .map_err(|e| format!("openh264 encoder init: {e}"))?,
-            width,
-            height,
-            force_keyframe: true,
-        })
-    }
-
-    fn request_keyframe(&mut self) {
-        self.force_keyframe = true;
-    }
-
-    fn encode_nv12(&mut self, nv12: &[u8], _pts: Duration) -> Result<Vec<AnnexB>, BoxErr> {
-        use openh264::formats::YUVBuffer;
-        if self.force_keyframe {
-            self.encoder.force_intra_frame();
-            self.force_keyframe = false;
-        }
-        let frame = YUVBuffer::from_vec(nv12.to_vec(), self.width as usize, self.height as usize);
-        let encoded = self
-            .encoder
-            .encode(&frame)
-            .map_err(|e| format!("openh264 encode: {e}"))?;
-        let mut data = Vec::new();
-        encoded.write_vec(&mut data);
-        if data.is_empty() {
-            return Ok(Vec::new());
-        }
-        // openh264's write_vec copies NAL payloads without start codes in
-        // some paths; guarantee the Annex-B framing str0m expects.
-        if !data.starts_with(&[0, 0, 0, 1]) {
-            data = crate::pattern::annexb_wrap(&data);
-        }
-        Ok(vec![AnnexB(data)])
     }
 }

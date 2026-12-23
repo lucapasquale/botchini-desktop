@@ -1,44 +1,48 @@
-//! Botchini desktop publisher — spike (steps 1–2).
+//! Botchini desktop: shares one window, with only that app's audio, to the Botchini
+//! server over WHIP, using a per-user stream key.
 //!
-//! Publishes a synthetic H.264 test pattern over WHIP to the Botchini server
-//! using a per-user stream key, so the capture→encode→WHIP path can be proven
-//! end-to-end (the pattern shows up on the guild's screens page) before the
-//! real Windows capture lands. `--capture` (Windows-only) enumerates and
-//! captures real windows instead of the pattern.
-//!
-//! Audio is deliberately **not** in this spike: step 3 adds WASAPI process
-//! loopback, which captures only the chosen app's audio (never the system
-//! mix, so the user's Discord is never retransmitted).
+//! Without arguments on Windows it opens the window picker. `--window` and `--pattern`
+//! publish straight from the command line.
 
+// A double-click must not open a console next to the app
+#![windows_subsystem = "windows"]
+
+mod audio;
+#[cfg(windows)]
+mod capture;
+mod image;
 mod logger;
+#[cfg(windows)]
+mod loopback;
 mod metrics;
+#[cfg(windows)]
+mod mf;
 mod pattern;
 mod publisher;
+mod session;
+#[cfg(windows)]
+mod ui;
+mod video;
 mod whip;
 
-#[cfg(all(windows, feature = "capture"))]
-mod capture;
-#[cfg(all(windows, feature = "capture"))]
-mod encoder;
-
 use std::error::Error;
+use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::Parser;
-use publisher::{FrameSink, Publisher};
+use session::{Config, Session, Source};
+use video::VideoConfig;
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "botchini-desktop",
-    about = "Publishes one window to Botchini over WHIP (spike: synthetic pattern)"
-)]
+pub type BoxErr = Box<dyn Error + Send + Sync>;
+
+#[derive(Debug, Clone, Parser)]
+#[command(name = "botchini-desktop", version, about = "Shares one window to Botchini, with its audio")]
 struct Args {
     /// Full WHIP URL, e.g. https://botchini.example.com/api/whip
-    /// Defaults to the production endpoint so a bare double-click/terminal
-    /// run has a sensible target instead of dying at argument parsing.
     #[arg(long, env = "BOTCHINI_WHIP_URL", default_value = "https://botchini.luca.codes/api/whip")]
     whip_url: String,
 
@@ -55,7 +59,7 @@ struct Args {
     #[arg(long, default_value = "1280x720")]
     size: String,
 
-    /// Frames per second of the test pattern.
+    /// Frames per second.
     #[arg(long, default_value_t = 30)]
     fps: u32,
 
@@ -67,8 +71,11 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     duration_secs: u64,
 
-    /// Windows only (--features capture): capture this window title substring
-    /// instead of the test pattern. First match wins.
+    /// Publish the synthetic test pattern (moving bar + beep) instead of a window.
+    #[arg(long)]
+    pattern: bool,
+
+    /// Windows only: share the first window whose title contains this, without the UI.
     #[arg(long)]
     window: Option<String>,
 
@@ -82,150 +89,93 @@ struct Args {
     #[arg(long, env = "BOTCHINI_PROM_ENDPOINT")]
     prom_endpoint: Option<String>,
 
+    /// Windows only: try the Media Foundation encoder before openh264 (experimental).
+    #[arg(long)]
+    media_foundation: bool,
+
     /// Windows only: list capturable windows and exit.
     #[arg(long)]
     list_windows: bool,
 }
 
 fn main() -> ExitCode {
-    // rustls needs an explicit process-default crypto provider when built
-    // with `rustls-no-provider` (ureq). Without this the first HTTPS call
-    // panics with "No CryptoProvider for Rustls".
+    // Being a windowed app, output only shows up when attached to the terminal it came from
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+    // ureq is built without a TLS crypto provider, so one has to be installed
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // Earliest possible trace: a pre-parse startup line in the log file.
-    // A missing required argument (double-click, bare terminal run) kills
-    // clap before Logger::init — without this, that failure is invisible.
-    if let Some(path) = logger::default_log_file() {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let args: Vec<String> = std::env::args().collect();
-            let _ = writeln!(
-                f,
-                "{{\"level\":\"info\",\"message\":\"process started: {}\",\"service\":\"botchini-desktop\"}}",
-                args.join(" ").replace('\\', "\\\\").replace('"', "\\\"")
-            );
-        }
-    }
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            // Last-resort surface: log it (stderr + file + Loki) before dying,
-            // so a double-click failure is never silent.
-            crate::log_error!("startup/publish failed: {e:#}");
-            if let Some(l) = logger::Logger::get() {
-                l.shutdown();
-            }
-            if let Some(m) = metrics::Metrics::get() {
-                m.shutdown();
-            }
-            eprintln!("botchini-desktop: {e:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args = Args::parse();
+    logger::Logger::init(args.loki_endpoint.clone());
+    metrics::Metrics::init(args.prom_endpoint.clone());
+    std::panic::set_hook(Box::new(|info| crate::log_error!("panic: {info}")));
+    crate::log_info!("botchini-desktop {} starting (whip={})", env!("CARGO_PKG_VERSION"), args.whip_url);
 
-    // Observability first: structured logs (stderr + optional Loki) and
-    // Prometheus remote-write are live before any publishing work, so even
-    // a failed startup leaves a trace in Grafana.
-    let _log = logger::Logger::init(args.loki_endpoint.clone());
-    let metrics = metrics::Metrics::init(args.prom_endpoint.clone());
-    crate::log_info!(
-        "botchini-desktop starting (whip={}, window={:?})",
-        args.whip_url,
-        args.window
-    );
-    metrics.push();
-    let source_label = if args.window.is_some() { "window" } else { "pattern" };
-    metrics.set_stats(|s| {
-        s.source = source_label.to_string();
-        s.bitrate_kbps = args.bitrate_kbps;
-    });
-
-    #[cfg(all(windows, feature = "capture"))]
-    if args.list_windows {
-        return capture::list_windows().map_err(|e| e.into());
+    let result = run(args);
+    if let Err(e) = &result {
+        crate::log_error!("failed: {e}");
     }
-
-    let key = match args.stream_key.clone().or_else(load_key_file) {
-        Some(k) if !k.trim().is_empty() => k.trim().to_owned(),
-        _ => {
-            return Err(
-                "no stream key: pass --stream-key, set BOTCHINI_STREAM_KEY, or create \
-                 stream-key.txt next to the exe (mint one on your guild's screens page, \
-                 OBS tab)"
-                    .into(),
-            )
-        }
-    };
-
-    let (width, height) = parse_size(&args.size)?;
-    let width = width.clamp(16, 3840) & !1;
-    let height = height.clamp(16, 2160) & !1;
-
-    let stop = Arc::new(AtomicBool::new(false));
-
-    #[cfg(unix)]
-    install_sigint(stop.clone());
-
-    let started = Instant::now();
-    let deadline = if args.duration_secs > 0 {
-        Some(started + Duration::from_secs(args.duration_secs))
-    } else {
-        None
-    };
-
-    #[cfg(all(windows, feature = "capture"))]
-    let mut sink: Box<dyn FrameSink> = if let Some(title) = &args.window {
-        Box::new(capture::WindowCapture::new(title)?)
-    } else {
-        Box::new(pattern::Pattern::new(width, height, args.fps, args.bitrate_kbps))
-    };
-    #[cfg(not(all(windows, feature = "capture")))]
-    let mut sink: Box<dyn FrameSink> =
-        Box::new(pattern::Pattern::new(width, height, args.fps, args.bitrate_kbps));
-
-    eprintln!(
-        "publishing {}x{} @ {}fps, {:.1} Mbps CBR → {}",
-        sink.width(),
-        sink.height(),
-        sink.fps(),
-        args.bitrate_kbps as f64 / 1000.0,
-        args.whip_url
-    );
-
-    let mut pubr = Publisher::new(&args.whip_url, &key, &args.stun)?;
-    metrics.set_stats(|s| {
-        s.streaming = true;
-        s.width = sink.width();
-        s.height = sink.height();
-        s.fps = sink.fps();
-    });
-    crate::log_info!("publishing to {}", args.whip_url);
-    let run_result = pubr.run(&mut *sink, stop, deadline);
-    metrics.set_stats(|s| {
-        s.streaming = false;
-        s.frames_sent = pubr.frames_sent();
-        s.keyframes_requested = pubr.keyframes_requested();
-    });
-    metrics.push();
-    run_result?;
-
-    let elapsed = started.elapsed();
-    crate::log_info!(
-        "stopped after {:.1}s ({} frames, {} keyframe requests)",
-        elapsed.as_secs_f64(),
-        pubr.frames_sent(),
-        pubr.keyframes_requested()
-    );
     if let Some(l) = logger::Logger::get() {
         l.shutdown();
     }
-    metrics.shutdown();
+    if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn run(args: Args) -> Result<(), BoxErr> {
+    #[cfg(windows)]
+    if args.list_windows {
+        for w in capture::list_windows() {
+            println!("{:<28} {}", w.process, w.title);
+        }
+        return Ok(());
+    }
+
+    let key = args.stream_key.clone().or_else(load_key);
+    let source = match (&args.window, args.pattern) {
+        #[cfg(windows)]
+        (Some(title), _) => Source::Window(
+            capture::list_windows()
+                .into_iter()
+                .find(|w| w.title.contains(title.as_str()))
+                .ok_or_else(|| format!("no window title contains '{title}'"))?,
+        ),
+        #[cfg(windows)]
+        (None, false) => return ui::run(key, Box::new(move |key| config(&args, key))),
+        _ => {
+            let (width, height) = parse_size(&args.size)?;
+            Source::Pattern {
+                width: (width.clamp(16, 3840) & !1) as usize,
+                height: (height.clamp(16, 2160) & !1) as usize,
+            }
+        }
+    };
+
+    let key = key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).ok_or(
+        "no stream key: pass --stream-key, set BOTCHINI_STREAM_KEY, or create stream-key.txt \
+         next to the app (get one on your server's screens page, \"From OBS\" tab)",
+    )?;
+    let session = Arc::new(Session::default());
+    #[cfg(unix)]
+    install_sigint(session.stop.clone());
+    session::run(config(&args, key), source, &session)?;
     Ok(())
+}
+
+fn config(args: &Args, stream_key: String) -> Config {
+    Config {
+        whip_url: args.whip_url.clone(),
+        stream_key,
+        stun: args.stun.clone(),
+        video: VideoConfig {
+            fps: args.fps.clamp(1, 60),
+            bitrate_kbps: args.bitrate_kbps.clamp(100, 50_000),
+            media_foundation: args.media_foundation,
+        },
+        duration: (args.duration_secs > 0).then(|| Duration::from_secs(args.duration_secs)),
+    }
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), Box<dyn Error + Send + Sync>> {
@@ -238,18 +188,26 @@ fn parse_size(s: &str) -> Result<(u32, u32), Box<dyn Error + Send + Sync>> {
     ))
 }
 
-fn load_key_file() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let path = exe.parent()?.join("stream-key.txt");
-    let text = std::fs::read_to_string(path).ok()?;
-    let key = text.trim().to_owned();
+/// The stream key is kept next to the app.
+fn key_path() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("stream-key.txt"))
+}
+
+fn load_key() -> Option<String> {
+    let key = std::fs::read_to_string(key_path()?).ok()?.trim().to_owned();
     (!key.is_empty()).then_some(key)
 }
 
+#[cfg(windows)]
+fn save_key(key: &str) -> std::io::Result<()> {
+    if load_key().as_deref() == Some(key) {
+        return Ok(());
+    }
+    std::fs::write(key_path().ok_or(std::io::ErrorKind::NotFound)?, key)
+}
+
 /// Unix: flip `stop` on SIGINT/SIGTERM so the loop exits cleanly and the
-/// WHIP DELETE goes out. On Windows the tray build owns lifecycle via IPC;
-/// the console spike relies on Ctrl-C killing the process (the server
-/// idles the room out a couple of minutes later either way).
+/// WHIP DELETE goes out.
 #[cfg(unix)]
 fn install_sigint(stop: Arc<AtomicBool>) {
     use std::sync::OnceLock;
@@ -264,8 +222,8 @@ fn install_sigint(stop: Arc<AtomicBool>) {
         unsafe extern "C" {
             fn signal(signum: i32, handler: usize) -> usize;
         }
-        signal(2, handler as usize);
-        signal(15, handler as usize);
+        signal(2, handler as *const () as usize);
+        signal(15, handler as *const () as usize);
     }
 }
 
