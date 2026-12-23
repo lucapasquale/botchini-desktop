@@ -91,12 +91,31 @@ pub fn resolve_endpoint(explicit: Option<String>, env_key: &str, default: &str) 
     }
 }
 
-/// `botchini-desktop.log` next to the running exe (falls back to cwd).
+/// Log file candidates, in order: next to the exe (the visible record the
+/// user expects), else the OS temp dir (always writable). The first path
+/// that opens for append wins; `None` if none do.
+pub fn log_file_candidates() -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            v.push(dir.join("botchini-desktop.log"));
+        }
+    }
+    v.push(std::env::temp_dir().join("botchini-desktop.log"));
+    v.push(std::path::PathBuf::from("botchini-desktop.log"));
+    v
+}
+
+/// Picks the first writable candidate (probes by opening for append).
 pub fn default_log_file() -> Option<std::path::PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("botchini-desktop.log")))
-        .or_else(|| Some(std::path::PathBuf::from("botchini-desktop.log")))
+    use std::io::Write;
+    for path in log_file_candidates() {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(b"");
+            return Some(path);
+        }
+    }
+    None
 }
 
 static LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();

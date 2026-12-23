@@ -37,7 +37,9 @@ use publisher::{FrameSink, Publisher};
 )]
 struct Args {
     /// Full WHIP URL, e.g. https://botchini.example.com/api/whip
-    #[arg(long, env = "BOTCHINI_WHIP_URL")]
+    /// Defaults to the production endpoint so a bare double-click/terminal
+    /// run has a sensible target instead of dying at argument parsing.
+    #[arg(long, env = "BOTCHINI_WHIP_URL", default_value = "https://botchini.luca.codes/api/whip")]
     whip_url: String,
 
     /// Per-user stream key (shown once on the screens page, OBS tab). Falls
@@ -86,6 +88,20 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    // Earliest possible trace: a pre-parse startup line in the log file.
+    // A missing required argument (double-click, bare terminal run) kills
+    // clap before Logger::init — without this, that failure is invisible.
+    if let Some(path) = logger::default_log_file() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let args: Vec<String> = std::env::args().collect();
+            let _ = writeln!(
+                f,
+                "{{\"level\":\"info\",\"message\":\"process started: {}\",\"service\":\"botchini-desktop\"}}",
+                args.join(" ").replace('\\', "\\\\").replace('"', "\\\"")
+            );
+        }
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
