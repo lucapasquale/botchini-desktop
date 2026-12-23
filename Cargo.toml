@@ -1,6 +1,6 @@
 [package]
 name = "botchini-desktop"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Native Windows publisher for Botchini screens: captures one window (video + that app's audio) and publishes it over WHIP. Portable single .exe, no installer."
 license = "MIT"
