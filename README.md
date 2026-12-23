@@ -13,70 +13,71 @@ page over WHIP — no browser tab needed, no OBS, no installer. One portable
 ## What it does
 
 ```
-window ─WGC/D3D11─▶ textura GPU ─Media Foundation HW (NVENC/QSV/AMF)─▶ H.264 ─┐
-app+filhos ─WASAPI process loopback─▶ PCM 48 kHz ─Opus────────────────────────┤
-                                                                              ▼
-Tray (GPUI) ── escolhe guild + janela ──▶ str0m (WHIP) ──UDP/SRTP──▶ Botchini room
-janela fechou ─▶ DELETE whip ─▶ transmissão encerra sozinha
+window ─WGC/D3D11─▶ GPU texture ─Media Foundation HW (NVENC/QSV/AMF)─▶ H.264 ─┐
+app+children ─WASAPI process loopback─▶ PCM 48 kHz ─Opus──────────────────────┤
+                                                                                ▼
+Tray (GPUI) ── pick guild + window ──▶ str0m (WHIP) ──UDP/SRTP──▶ Botchini room
+window closed ─▶ DELETE whip ─▶ stream ends automatically
 ```
 
-- **Áudio só do app escolhido** (process loopback, árvore de processos
-  inteira). O Discord do usuário **nunca** é retransmitido — não há caminho
-  de captura do mix do sistema neste app.
-- **Idle ~0%**: nada de polling de fundo. Sem transmitir, o processo só
-  dorme na bandeja (ícone, sem janela); captura/áudio/encoder só existem
-  durante a sessão.
-- **Encode hardware**: Media Foundation escolhe NVENC/QSV/AMF sozinho,
-  entrada é a própria textura D3D11 da captura (zero-copy GPU→GPU).
+- **Audio from the chosen app only** (process loopback, whole process
+  tree). The user's Discord is **never** retransmitted — there is no
+  system-mix capture path in this app.
+- **Idle ~0%**: no background polling. While not publishing, the process
+  just sleeps in the tray (icon, no window); capture/audio/encoder only
+  exist during the session.
+- **Hardware encode**: Media Foundation picks NVENC/QSV/AMF on its own;
+  input is the capture's own D3D11 texture (GPU→GPU zero copy).
 
 ## Build
 
-Requer Rust ≥ 1.89 (toolchain MSVC no Windows):
+Requires Rust ≥ 1.89 (MSVC toolchain on Windows):
 
 ```powershell
-cargo build --release            # publisher (pattern) + tray
-cargo build --release --features capture   # + real WGC window capture
+cargo build --release                        # publisher (pattern) + tray
+cargo build --release --features capture     # + real WGC window capture
 ```
 
-O binário sai em `target\release\botchini-desktop.exe`. Sem instalador,
-sem admin, sem runtime extra.
+The binary lands at `target\release\botchini-desktop.exe`. No installer,
+no admin, no extra runtime.
 
-## Uso (spike)
+## Usage (spike)
 
-1. Na página do servidor (`/screens/<guild_id>`), aba **From OBS**, crie sua
-   stream key (ela aparece uma única vez).
-2. Salve-o em `stream-key.txt` ao lado do `.exe` (ou use `--stream-key` /
+1. On the server page (`/screens/<guild_id>`), **From OBS** tab, create your
+   stream key (it is shown only once).
+2. Save it to `stream-key.txt` next to the `.exe` (or use `--stream-key` /
    `BOTCHINI_STREAM_KEY`).
-3. Publique o padrão de teste (aparece na página como share do OBS):
+3. Publish the test pattern (shows up on the page as an OBS share):
 
 ```powershell
-.\botchini-desktop.exe --whip-url https://SEU_HOST/api/whip
+.\botchini-desktop.exe --whip-url https://YOUR_HOST/api/whip
 ```
 
-4. Capture uma janela real pelo título (requer build com `--features capture`):
+4. Capture a real window by title (requires a `--features capture` build):
 
 ```powershell
-.\botchini-desktop.exe --whip-url https://SEU_HOST/api/whip --window "Minecraft"
-.\botchini-desktop.exe --list-windows   # enumera janelas capturáveis
+.\botchini-desktop.exe --whip-url https://YOUR_HOST/api/whip --window "Minecraft"
+.\botchini-desktop.exe --list-windows   # enumerate capturable windows
 ```
 
-`--duration-secs N` encerra sozinho depois de N segundos; Ctrl-C também
-faz `DELETE` da sessão WHIP no servidor.
+`--duration-secs N` stops on its own after N seconds; Ctrl-C also issues
+the WHIP session `DELETE` on the server.
 
 ## Roadmap
 
-- [x] **Spike 1–2**: publisher WHIP (str0m) publicando padrão sintético H.264
-  com stream key; enumeração/captura WGC compilando atrás de `--features capture`.
-- [ ] **M2**: encoder Media Foundation hardware (frame→Annex B, PLI força keyframe)
-  sobre os frames reais do WGC.
-- [ ] **M3**: áudio per-app via WASAPI process loopback → Opus; `on_closed` da
-  janela encerra a sessão.
-- [ ] **M4**: UI GPUI no tray (login Discord via navegador + deep-link, picker
-  de guild/janela, atalho `Ctrl+Shift+B`), token no Credential Manager.
+- [x] **Spike 1–2**: WHIP publisher (str0m) publishing a synthetic H.264
+  pattern with a stream key; WGC enumeration/capture compiling behind
+  `--features capture`.
+- [ ] **M2**: Media Foundation hardware encoder (frame→Annex B, PLI forces
+  keyframe) over real WGC frames.
+- [ ] **M3**: per-app audio via WASAPI process loopback → Opus; the window's
+  `on_closed` ends the session.
+- [ ] **M4**: GPUI tray UI (Discord login via browser + deep link, guild/window
+  picker, `Ctrl+Shift+B` shortcut), token in the Credential Manager.
 
-## Notas
+## Notes
 
-- Fullscreen **exclusivo** não é capturado pelo Windows Graphics Capture
-  (limitação do Windows, igual no Discord/OBS) — use *borderless*.
-- Mínimo: Windows 10 1903+ (WGC por handle); áudio per-app exige Windows 11
-  (build 20348+) com fallback p/ loopback do sistema.
+- **Exclusive** fullscreen is not captured by Windows Graphics Capture
+  (Windows limitation, same as Discord/OBS) — use *borderless*.
+- Minimum: Windows 10 1903+ (WGC by handle); per-app audio requires
+  Windows 11 (build 20348+) with a system-loopback fallback.
