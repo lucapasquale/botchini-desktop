@@ -587,7 +587,13 @@ impl Ui {
     fn show_progress(&mut self) {
         let Some(running) = &mut self.running else { return };
         let stats = &running.session.stats;
-        if running.session.stop.load(Ordering::Relaxed) || !stats.connected.load(Ordering::Relaxed) {
+        if running.session.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if !stats.connected.load(Ordering::Relaxed) {
+            if running.live_since.is_some() {
+                self.set_status("Connection lost, reconnecting...");
+            }
             return;
         }
         let live = running.live_since.get_or_insert_with(Instant::now).elapsed().as_secs();

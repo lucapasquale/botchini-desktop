@@ -12,6 +12,8 @@ portable `.exe`.
 3. The stream ends when you press **Stop streaming**, quit the app, or close the
    shared window.
 
+When the server restarts, the app reconnects by itself for up to two minutes.
+
 The app stays in the tray: click its icon to open the window, right-click it to stop the
 stream, start with Windows, log out or quit. Windows puts new icons behind the `^` arrow, drag it to
 the taskbar to keep it visible.
