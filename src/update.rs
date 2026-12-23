@@ -7,6 +7,8 @@ use serde_json::Value;
 use crate::BoxErr;
 
 pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/lucapasquale/botchini-desktop/releases/latest";
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+pub const HIDDEN_ARG: &str = "--tray";
 const ASSET: &str = "botchini-desktop.exe";
 const MAX_SIZE: u64 = 100 * 1024 * 1024;
 const RESTARTED: &str = "BOTCHINI_DESKTOP_RESTARTED";
@@ -18,7 +20,8 @@ pub struct Update {
 
 impl Update {
     pub fn restart(&self) -> std::io::Result<()> {
-        Command::new(&self.exe).args(std::env::args_os().skip(1)).env(RESTARTED, "1").spawn().map(drop)
+        let args = std::env::args_os().skip(1).filter(|arg| arg != HIDDEN_ARG);
+        Command::new(&self.exe).args(args).arg(HIDDEN_ARG).env(RESTARTED, &self.version).spawn().map(drop)
     }
 }
 
@@ -31,13 +34,16 @@ struct Release {
 
 pub fn install_latest(release_url: &str) -> Result<Option<Update>, BoxErr> {
     let exe = std::env::current_exe()?;
-    if release_url == "off" || std::env::var_os(RESTARTED).is_some() || is_backup(&exe) {
+    if release_url == "off" || is_backup(&exe) {
         return Ok(None);
     }
     let latest = serde_json::from_slice(&get(release_url, Duration::from_secs(15))?)?;
     let Some(release) = newer_release(&latest, env!("CARGO_PKG_VERSION"))? else {
         return Ok(None);
     };
+    if std::env::var(RESTARTED).is_ok_and(|version| version == release.version) {
+        return Ok(None);
+    }
     crate::log_info!("updating to {}", release.version);
     let new = get(&release.url, Duration::from_secs(300))?;
     if sha256(&new) != release.sha256 {

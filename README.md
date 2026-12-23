@@ -9,15 +9,20 @@ portable `.exe`.
 1. Open `botchini-desktop.exe`, press **Log in with Discord** and pick your server in the
    browser. Log in again to switch servers.
 2. Pick a window and press **Start streaming**.
-3. The stream ends when you press **Stop streaming**, close the app, or close the
+3. The stream ends when you press **Stop streaming**, quit the app, or close the
    shared window.
+
+The app stays in the tray: click its icon to open the window, right-click it to stop the
+stream, start with Windows or quit. Windows puts new icons behind the `^` arrow, drag it to
+the taskbar to keep it visible.
 
 The login's stream key is kept in `stream-key.txt` next to the app. A key from the
 **From OBS** tab of your server's screens page can be pasted instead.
 
-The app updates itself from the latest GitHub release when it opens, and restarts unless a
-stream or login is running. The previous version is kept as `botchini-desktop.old.exe`. Pass
-`--update-url off` to disable it.
+The app updates itself from the latest GitHub release when it opens and every 6 hours, and
+restarts into the tray once its window is closed and no stream or login is running. The
+previous version is kept as `botchini-desktop.old.exe`. Pass `--update-url off` to disable
+it.
 
 The app is not signed, so Windows SmartScreen asks the first time: *More info → Run
 anyway*.
@@ -27,6 +32,7 @@ It also works from a terminal, where every option is listed by `--help`:
 ```powershell
 .\botchini-desktop.exe --list-windows
 .\botchini-desktop.exe --window "Minecraft"
+.\botchini-desktop.exe --tray   # start without opening the window
 .\botchini-desktop.exe --pattern --duration-secs 30   # test picture and beep
 ```
 
@@ -54,6 +60,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `main.rs` | Command line, stream key storage |
 | `ui.rs` | The app's window |
 | `login.rs` | Discord login through the browser |
+| `tray.rs` | Tray icon and menu, single instance, start with Windows |
 | `update.rs` | Self-update |
 | `session.rs` | Starts and stops the threads of one stream |
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
@@ -88,7 +95,6 @@ The tag must match `Cargo.toml`. Pre-releases are not installed by the updater.
 ## Not done yet
 
 - Hardware encoding (NVENC, QuickSync, AMF)
-- Tray icon and shortcut
 
 ## Observability
 
