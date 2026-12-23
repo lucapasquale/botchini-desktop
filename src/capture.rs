@@ -5,15 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GetClassLongPtrW, GetClassNameW, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW, GCLP_HICON, GWL_EXSTYLE, HICON, ICON_BIG,
+    ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON, WS_EX_TOOLWINDOW,
 };
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
@@ -36,7 +37,7 @@ const MIN_FRAME_GAP: Duration = Duration::from_millis(12);
 
 #[derive(Clone, Debug)]
 pub struct WindowInfo {
-    hwnd: isize,
+    pub hwnd: isize,
     pub title: String,
     /// Executable name, like `chrome.exe`.
     pub process: String,
@@ -79,6 +80,25 @@ fn window_info(hwnd: HWND) -> Option<WindowInfo> {
         let pid = content_pid(hwnd);
         Some(WindowInfo { hwnd: hwnd.0 as isize, title, process: process_name(pid), pid })
     }
+}
+
+pub fn window_icon(window: &WindowInfo) -> Option<HICON> {
+    let hwnd = HWND(window.hwnd as *mut _);
+    let ask = |kind: u32| {
+        let mut icon = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                hwnd, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, 50, Some(&mut icon),
+            )
+        };
+        icon
+    };
+    [ICON_BIG, ICON_SMALL2]
+        .into_iter()
+        .map(ask)
+        .find(|&icon| icon != 0)
+        .or_else(|| Some(unsafe { GetClassLongPtrW(hwnd, GCLP_HICON) }).filter(|&icon| icon != 0))
+        .map(|icon| HICON(icon as *mut _))
 }
 
 fn class_name(hwnd: HWND) -> String {

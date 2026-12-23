@@ -1,4 +1,4 @@
-//! The app's window (plain Win32 controls): stream key, window list and a start button.
+//! The app's window (plain Win32 controls): Discord login, then window picker and a start button.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -7,28 +7,26 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateFontW, GetSysColorBrush, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE,
-    DEFAULT_CHARSET, FW_NORMAL, OUT_DEFAULT_PRECIS,
-};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::{ShellExecuteW, NINF_KEY, NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::capture::{list_windows, WindowInfo};
+use crate::capture::list_windows;
 use crate::login::{self, Login};
 use crate::session::{self, Config, Session, Source};
+use crate::theme::{self, px, Kind};
 use crate::tray::{self, Instance, MenuIds, Tray};
 use crate::update::{self, Update};
-use crate::BoxErr;
+use crate::whip::KEY_REFUSED;
+use crate::{picker, BoxErr};
 
-const ID_REFRESH: usize = 1;
-const ID_LIST: usize = 2;
-const ID_START: usize = 3;
+const ID_START: usize = IDOK.0 as usize;
+const ID_LIST: usize = 5;
+const ID_REFRESH: usize = 3;
 const ID_LOGIN: usize = 4;
-const MENU: MenuIds = MenuIds { open: 10, stop: 11, startup: 12, quit: 13 };
+const MENU: MenuIds = MenuIds { open: 10, stop: 11, startup: 12, quit: 13, logout: 14 };
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const ESCAPE: usize = IDCANCEL.0 as usize;
 const REOPEN_DELAY: Duration = Duration::from_millis(300);
@@ -36,18 +34,19 @@ const REOPEN_DELAY: Duration = Duration::from_millis(300);
 const WM_SESSION_ENDED: u32 = WM_APP + 1;
 const WM_LOGIN_ENDED: u32 = WM_APP + 3;
 const WM_UPDATED: u32 = WM_APP + 2;
-const LISTBOX_ERROR: isize = -1;
+const PICK_A_WINDOW: &str = "Pick a window and start streaming.";
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 struct Ui {
     window: HWND,
-    key: HWND,
     login: HWND,
+    login_status: HWND,
     refresh: HWND,
     list: HWND,
     start: HWND,
     status: HWND,
-    windows: Vec<WindowInfo>,
+    main_view: Vec<HWND>,
+    key: Option<String>,
     config: Box<dyn Fn(String) -> Config>,
     whip_url: String,
     running: Option<Running>,
@@ -98,7 +97,7 @@ pub fn run(
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: tray::idle_icon()?,
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: theme::with(|theme| theme.background),
             lpszClassName: tray::WINDOW_CLASS,
             ..Default::default()
         };
@@ -106,10 +105,9 @@ pub fn run(
             return Err("could not register the window class".into());
         }
 
-        let dpi = GetDpiForSystem() as i32;
-        let px = move |v: i32| v * dpi / 96;
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(476) };
+        picker::register()?;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(530) };
         AdjustWindowRectEx(&mut rect, style, false, WS_EX_TOOLWINDOW)?;
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -126,47 +124,45 @@ pub fn run(
             None,
         )?;
 
-        let font = CreateFontW(
-            -px(14), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
-        );
-        let control = |class: PCWSTR, text: PCWSTR, style: u32, (x, y, w, h): (i32, i32, i32, i32), id: usize| {
-            let border = if style & WS_BORDER.0 != 0 { WS_EX_CLIENTEDGE } else { WINDOW_EX_STYLE(0) };
+        theme::style_frame(window);
+
+        let control = |class: PCWSTR, text: PCWSTR, style: u32, (x, y, w, h): (i32, i32, i32, i32), id: usize, font: HFONT| {
             let hwnd = CreateWindowExW(
-                border, class, text, WINDOW_STYLE(style & !WS_BORDER.0) | WS_CHILD | WS_VISIBLE,
+                WINDOW_EX_STYLE(0), class, text, WINDOW_STYLE(style) | WS_CHILD,
                 px(x), px(y), px(w), px(h), Some(window), Some(HMENU(id as *mut _)), Some(instance.into()), None,
             )?;
             SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             windows::core::Result::Ok(hwnd)
         };
+        let (text, strong, title) = theme::with(|theme| (theme.text, theme.strong, theme.title));
         let tab = WS_TABSTOP.0;
-        control(w!("STATIC"), w!("Log in, or paste a stream key from your server's screens page"), 0, (16, 14, 488, 20), 0)?;
-        let key = control(
-            w!("EDIT"), w!(""), tab | WS_BORDER.0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32, (16, 36, 308, 28), 0,
-        )?;
-        let login = control(w!("BUTTON"), w!("Log in with Discord"), tab, (334, 36, 170, 28), ID_LOGIN)?;
-        control(w!("STATIC"), w!("Window to share"), 0, (16, 82, 300, 20), 0)?;
-        let refresh = control(w!("BUTTON"), w!("Refresh"), tab, (414, 74, 90, 28), ID_REFRESH)?;
-        let list = control(
-            w!("LISTBOX"), w!(""),
-            tab | WS_BORDER.0 | WS_VSCROLL.0 | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
-            (16, 108, 488, 250), ID_LIST,
-        )?;
-        let start = control(
-            w!("BUTTON"), w!("Start streaming"), tab | BS_DEFPUSHBUTTON as u32, (16, 370, 488, 38), ID_START,
-        )?;
-        let status = control(w!("STATIC"), w!(""), SS_NOPREFIX_STYLE, (16, 418, 488, 50), 0)?;
+        let (button, label) = (w!("BUTTON"), w!("STATIC"));
+
+        let login = control(button, w!("Log in with Discord"), tab, (150, 243, 220, 44), ID_LOGIN, strong)?;
+        let login_status = control(label, w!(""), SS_NOPREFIX_STYLE | SS_CENTER_STYLE, (40, 303, 440, 60), 0, text)?;
+
+        let logo = control(label, w!(""), SS_ICON_STYLE | SS_REALSIZECONTROL_STYLE, (16, 14, 28, 28), 0, text)?;
+        SendMessageW(logo, STM_SETICON, Some(WPARAM(tray::logo(px(28))?.0 as usize)), None);
+        let brand = control(label, w!("BOTCHINI"), SS_CENTERIMAGE_STYLE, (54, 14, 200, 28), 0, title)?;
+        let refresh = control(button, w!("Refresh"), tab, (414, 13, 90, 30), ID_REFRESH, strong)?;
+        let list = control(picker::CLASS, w!("Windows"), tab, (16, 58, 488, 350), ID_LIST, text)?;
+        let start = control(button, w!("Start streaming"), tab | BS_DEFPUSHBUTTON as u32, (16, 420, 488, 42), ID_START, strong)?;
+        let status = control(label, w!(""), SS_NOPREFIX_STYLE, (16, 474, 488, 44), 0, text)?;
+
+        theme::set_text_color(brand, theme::BRAND);
+        theme::set_button_kind(login, Kind::Primary);
+        theme::set_button_kind(refresh, Kind::Secondary);
+        theme::set_button_kind(start, Kind::Primary);
 
         let mut ui = Ui {
-            window, key, login, refresh, list, start, status, whip_url,
-            windows: vec![], config, running: None, logging_in: None, tray: Tray::new(window)?,
+            window, login, login_status, refresh, list, start, status, whip_url,
+            main_view: vec![logo, brand, refresh, list, start, status],
+            key: saved_key.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()),
+            config, running: None, logging_in: None, tray: Tray::new(window)?,
             instance: Some(single_instance), update: None, hidden_at: None, closing: false,
         };
-        let first_run = saved_key.is_none();
-        if let Some(saved) = saved_key {
-            SetWindowTextW(key, &HSTRING::from(saved))?;
-        }
-        ui.refresh();
+        let first_run = ui.key.is_none();
+        ui.show_view();
         if !start_hidden {
             ui.open();
         }
@@ -195,14 +191,31 @@ pub fn run(
 
 /// Window titles in the status line are shown as they are, `&` included.
 const SS_NOPREFIX_STYLE: u32 = 0x80;
+const SS_CENTER_STYLE: u32 = 0x1;
+const SS_CENTERIMAGE_STYLE: u32 = 0x200;
+const SS_ICON_STYLE: u32 = 0x3;
+const SS_REALSIZECONTROL_STYLE: u32 = 0x40;
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == tray::WM_TRAY && lparam.0 as u32 & 0xffff == WM_CONTEXTMENU {
-        let streaming = UI.with(|cell| cell.try_borrow().is_ok_and(|ui| ui.as_ref().is_some_and(|ui| ui.running.is_some())));
-        if let Err(e) = tray::show_menu(hwnd, &MENU, streaming) {
+        let (streaming, logged_in) = UI.with(|cell| {
+            let ui = cell.try_borrow().ok();
+            let ui = ui.as_ref().and_then(|ui| ui.as_ref());
+            (ui.is_some_and(|ui| ui.running.is_some()), ui.is_some_and(|ui| ui.key.is_some()))
+        });
+        if let Err(e) = tray::show_menu(hwnd, &MENU, streaming, logged_in) {
             crate::log_warn!("could not show the tray menu: {e}");
         }
         return LRESULT(0);
+    }
+    match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return theme::control_color(wparam, lparam),
+        WM_NOTIFY => {
+            if let Some(result) = theme::draw_button(lparam) {
+                return result;
+            }
+        }
+        _ => {}
     }
     // Changing a control sends messages back here while the state is borrowed. None of
     // those is one of ours, so they go to the default handler
@@ -219,9 +232,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     (id, BN_CLICKED) if id == MENU.open => ui.open(),
                     (id, BN_CLICKED) if id == MENU.stop => ui.stop(),
                     (id, BN_CLICKED) if id == MENU.startup => ui.toggle_startup(),
+                    (id, BN_CLICKED) if id == MENU.logout => {
+                        ui.log_out();
+                        ui.open();
+                    }
                     (id, BN_CLICKED) if id == MENU.quit => ui.quit(),
                     (ID_LOGIN, BN_CLICKED) => ui.toggle_login(),
-                    (ID_LIST, LBN_DBLCLK) if ui.running.is_none() && ui.logging_in.is_none() => ui.toggle(),
+                    (ID_LIST, LBN_DBLCLK) if ui.running.is_none() => ui.toggle(),
                     _ => return false,
                 }
                 true
@@ -299,12 +316,56 @@ fn install_update(window: HWND, url: String) {
 
 impl Ui {
     fn set_status(&self, text: &str) {
-        let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(text)) };
+        self.write_status(text, theme::MUTED);
     }
 
-    fn selected(&self) -> Option<&WindowInfo> {
-        let index = unsafe { SendMessageW(self.list, LB_GETCURSEL, None, None) }.0;
-        if index == LISTBOX_ERROR { None } else { self.windows.get(index as usize) }
+    fn set_error(&self, text: &str) {
+        self.write_status(text, theme::ERROR);
+    }
+
+    fn write_status(&self, text: &str, color: u32) {
+        let label = if self.key.is_some() { self.status } else { self.login_status };
+        let _ = unsafe { SetWindowTextW(label, &HSTRING::from(text)) };
+        theme::set_text_color(label, color);
+    }
+
+    fn show_view(&mut self) {
+        let logged_in = self.key.is_some();
+        let show = |control: HWND, on: bool| {
+            let _ = unsafe { ShowWindow(control, if on { SW_SHOW } else { SW_HIDE }) };
+        };
+        self.main_view.iter().for_each(|&control| show(control, logged_in));
+        [self.login, self.login_status].into_iter().for_each(|control| show(control, !logged_in));
+        if logged_in {
+            self.refresh();
+        } else {
+            picker::set_windows(vec![]);
+            self.set_status("");
+        }
+        self.focus();
+    }
+
+    fn focus(&self) {
+        let control = match (&self.key, &self.running) {
+            (None, _) => self.login,
+            (_, Some(_)) => self.start,
+            _ => self.list,
+        };
+        if self.is_open() {
+            let _ = unsafe { SetFocus(Some(control)) };
+        }
+    }
+
+    fn log_out(&mut self) {
+        if self.running.is_some() || self.key.is_none() {
+            return;
+        }
+        self.key = None;
+        self.show_view();
+        if let Err(e) = crate::delete_key() {
+            crate::log_warn!("could not delete the stream key: {e}");
+            self.set_error("Could not delete stream-key.txt, delete it to stay logged out.");
+        }
     }
 
     fn is_open(&self) -> bool {
@@ -317,9 +378,10 @@ impl Ui {
         }
         unsafe {
             if !self.is_open() {
-                if self.running.is_none() {
+                if self.running.is_none() && self.key.is_some() {
                     self.list_windows();
                 }
+                picker::show_thumbnails();
                 if let Some(at) = self.tray.popup_position() {
                     let _ = SetWindowPos(self.window, None, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
@@ -327,11 +389,13 @@ impl Ui {
             }
             let _ = SetForegroundWindow(self.window);
         }
+        self.focus();
     }
 
     fn hide(&mut self) {
         if self.is_open() {
             let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+            picker::hide_thumbnails();
             self.hidden_at = Some(Instant::now());
             self.restart_if_idle();
         }
@@ -370,28 +434,14 @@ impl Ui {
 
     fn refresh(&mut self) {
         self.list_windows();
-        self.set_status("Pick a window and start streaming.");
+        self.set_status(PICK_A_WINDOW);
     }
 
-    fn list_windows(&mut self) {
-        let selected = self.selected().map(|w| w.title.clone());
-        self.windows = list_windows();
-        unsafe {
-            SendMessageW(self.list, LB_RESETCONTENT, None, None);
-            for window in &self.windows {
-                let line = HSTRING::from(format!("{}   ({})", window.title, window.process));
-                SendMessageW(self.list, LB_ADDSTRING, None, Some(LPARAM(line.as_ptr() as isize)));
-            }
-            if let Some(index) = self.windows.iter().position(|w| Some(&w.title) == selected.as_ref()) {
-                SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(index)), None);
-            }
+    fn list_windows(&self) {
+        picker::set_windows(list_windows());
+        if self.is_open() {
+            picker::show_thumbnails();
         }
-    }
-
-    fn typed_key(&self) -> String {
-        let mut buf = [0u16; 512];
-        let len = unsafe { GetWindowTextW(self.key, &mut buf) } as usize;
-        String::from_utf16_lossy(&buf[..len]).trim().to_owned()
     }
 
     fn updated(&mut self, update: Update) {
@@ -405,8 +455,7 @@ impl Ui {
             return;
         }
         let Some(update) = self.update.take() else { return };
-        let key = self.typed_key();
-        if !key.is_empty() && let Err(e) = crate::save_key(&key) {
+        if let Some(key) = &self.key && let Err(e) = crate::save_key(key) {
             crate::log_warn!("could not save the stream key: {e}");
         }
         self.instance = None;
@@ -427,16 +476,10 @@ impl Ui {
         if self.running.is_some() {
             return self.stop();
         }
-        let key = self.typed_key();
-        if key.is_empty() {
-            return self.set_status("Log in with Discord first.");
-        }
-        let Some(window) = self.selected().cloned() else {
-            return self.set_status("Pick a window from the list first.");
+        let Some(key) = self.key.clone() else { return };
+        let Some(window) = picker::selected() else {
+            return self.set_error("Pick a window first.");
         };
-        if let Err(e) = crate::save_key(&key) {
-            crate::log_warn!("could not save the stream key: {e}");
-        }
 
         let session = Arc::new(Session::default());
         let config = (self.config)(key);
@@ -487,11 +530,10 @@ impl Ui {
 
     fn set_logging_in(&self, logging_in: bool) {
         unsafe {
-            for control in [self.key, self.start] {
-                let _ = EnableWindow(control, !logging_in);
-            }
-            let label = if logging_in { w!("Cancel login") } else { w!("Log in with Discord") };
+            let (label, kind) =
+                if logging_in { (w!("Cancel"), Kind::Secondary) } else { (w!("Log in with Discord"), Kind::Primary) };
             let _ = SetWindowTextW(self.login, label);
+            theme::set_button_kind(self.login, kind);
         }
     }
 
@@ -501,16 +543,17 @@ impl Ui {
         self.set_logging_in(false);
         match result {
             Ok(login) => {
-                let _ = unsafe { SetWindowTextW(self.key, &HSTRING::from(&login.stream_key)) };
                 if let Err(e) = crate::save_key(&login.stream_key) {
                     crate::log_warn!("could not save the stream key: {e}");
                 }
+                self.key = Some(login.stream_key);
+                self.show_view();
                 self.open();
-                self.set_status(&format!("Logged in as {} on {}. Pick a window and start streaming.", login.user, login.server));
+                self.set_status(&format!("Logged in as {} on {}. {PICK_A_WINDOW}", login.user, login.server));
             }
             Err(e) => {
                 crate::log_warn!("login failed: {e}");
-                self.set_status(&format!("Login failed: {e}."));
+                self.set_error(&format!("Login failed: {e}."));
             }
         }
         self.restart_if_idle();
@@ -518,12 +561,17 @@ impl Ui {
 
     fn set_streaming(&self, streaming: bool) {
         unsafe {
-            for control in [self.key, self.login, self.refresh, self.list] {
+            for control in [self.refresh, self.list] {
                 let _ = EnableWindow(control, !streaming);
             }
             let _ = EnableWindow(self.start, true);
-            let label = if streaming { w!("Stop streaming") } else { w!("Start streaming") };
+            let (label, kind) = if streaming {
+                (w!("Stop streaming"), Kind::Danger)
+            } else {
+                (w!("Start streaming"), Kind::Primary)
+            };
             let _ = SetWindowTextW(self.start, label);
+            theme::set_button_kind(self.start, kind);
             // Only ticks during a session, so the idle app never wakes up
             if streaming {
                 SetTimer(Some(self.window), 1, 1000, None);
@@ -531,6 +579,7 @@ impl Ui {
                 let _ = KillTimer(Some(self.window), 1);
             }
         }
+        self.focus();
     }
 
     fn show_progress(&mut self) {
@@ -568,11 +617,17 @@ impl Ui {
         self.tray.set_live(None);
         self.set_streaming(false);
         self.list_windows();
-        let status = match result {
+        let status = match &result {
             Ok(reason) => format!("Stream ended: {reason}."),
             Err(e) => format!("Stream failed: {e}"),
         };
-        self.set_status(&status);
+        if result.as_ref().is_err_and(|e| e == KEY_REFUSED) {
+            self.log_out();
+        }
+        match result {
+            Ok(_) => self.set_status(&status),
+            Err(_) => self.set_error(&status),
+        }
         if !self.is_open() {
             self.tray.notify("Botchini Desktop", &status);
         }

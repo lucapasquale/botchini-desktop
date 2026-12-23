@@ -112,10 +112,11 @@ pub struct MenuIds {
     pub open: usize,
     pub stop: usize,
     pub startup: usize,
+    pub logout: usize,
     pub quit: usize,
 }
 
-pub fn show_menu(window: HWND, ids: &MenuIds, streaming: bool) -> windows::core::Result<()> {
+pub fn show_menu(window: HWND, ids: &MenuIds, streaming: bool, logged_in: bool) -> windows::core::Result<()> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let checked = if starts_with_windows() { MF_CHECKED } else { MF_UNCHECKED };
@@ -125,6 +126,10 @@ pub fn show_menu(window: HWND, ids: &MenuIds, streaming: bool) -> windows::core:
         }
         AppendMenuW(menu, MF_STRING | checked, ids.startup, w!("Start with Windows"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+        if logged_in {
+            let enabled = if streaming { MF_GRAYED } else { MF_ENABLED };
+            AppendMenuW(menu, MF_STRING | enabled, ids.logout, w!("Log out"))?;
+        }
         AppendMenuW(menu, MF_STRING, ids.quit, w!("Quit"))?;
         SetMenuDefaultItem(menu, ids.open as u32, 0)?;
 
@@ -202,6 +207,10 @@ pub fn set_starts_with_windows(on: bool) -> windows::core::Result<()> {
 
 pub fn idle_icon() -> windows::core::Result<HICON> {
     icon(include_bytes!("../assets/idle.png"))
+}
+
+pub fn logo(size: i32) -> windows::core::Result<HICON> {
+    unsafe { CreateIconFromResourceEx(include_bytes!("../assets/idle.png"), true, ICON_VERSION, size, size, LR_DEFAULTCOLOR) }
 }
 
 fn icon(png: &[u8]) -> windows::core::Result<HICON> {

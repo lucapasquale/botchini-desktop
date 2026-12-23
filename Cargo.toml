@@ -1,6 +1,6 @@
 [package]
 name = "botchini-desktop"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Native Windows publisher for Botchini screens: captures one window (video + that app's audio) and publishes it over WHIP. Portable single .exe, no installer."
 license = "MIT"
@@ -44,6 +44,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
@@ -55,6 +56,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

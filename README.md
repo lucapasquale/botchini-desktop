@@ -7,17 +7,16 @@ portable `.exe`.
 ## Usage
 
 1. Open `botchini-desktop.exe`, press **Log in with Discord** and pick your server in the
-   browser. Log in again to switch servers.
-2. Pick a window and press **Start streaming**.
+   browser. To switch servers, right-click the tray icon, **Log out**, and log in again.
+2. Pick a window from the previews and press **Start streaming**.
 3. The stream ends when you press **Stop streaming**, quit the app, or close the
    shared window.
 
 The app stays in the tray: click its icon to open the window, right-click it to stop the
-stream, start with Windows or quit. Windows puts new icons behind the `^` arrow, drag it to
+stream, start with Windows, log out or quit. Windows puts new icons behind the `^` arrow, drag it to
 the taskbar to keep it visible.
 
-The login's stream key is kept in `stream-key.txt` next to the app. A key from the
-**From OBS** tab of your server's screens page can be pasted instead.
+The login is kept in `stream-key.txt` next to the app, and logging out deletes it.
 
 The app updates itself from the latest GitHub release when it opens and every 6 hours, and
 restarts into the tray once its window is closed and no stream or login is running. The
@@ -59,6 +58,8 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 |---|---|
 | `main.rs` | Command line, stream key storage |
 | `ui.rs` | The app's window |
+| `picker.rs`, `grid.rs` | Window previews and their layout |
+| `theme.rs` | Colors, fonts and buttons |
 | `login.rs` | Discord login through the browser |
 | `tray.rs` | Tray icon and menu, single instance, start with Windows |
 | `update.rs` | Self-update |

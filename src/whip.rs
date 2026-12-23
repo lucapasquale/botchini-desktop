@@ -14,6 +14,8 @@
 use std::error::Error;
 use std::fmt;
 
+pub const KEY_REFUSED: &str = "the login expired, log in with Discord again";
+
 pub struct WhipSession {
     /// Absolute URL of the session resource (from `Location`, resolved
     /// against the base URL). DELETE goes here.
@@ -55,9 +57,7 @@ pub fn post_offer(
         .content_type("application/sdp")
         .send(offer_sdp)
         .map_err(|e| match e {
-            ureq::Error::StatusCode(401) => {
-                err("the server refused the stream key, log in with Discord again")
-            }
+            ureq::Error::StatusCode(401) => err(KEY_REFUSED),
             ureq::Error::StatusCode(code) => {
                 err(format!("WHIP POST {whip_url} refused with HTTP {code}"))
             }

@@ -10,6 +10,8 @@
 mod audio;
 #[cfg(windows)]
 mod capture;
+#[cfg(any(windows, test))]
+mod grid;
 mod image;
 mod logger;
 #[cfg(any(windows, test))]
@@ -20,8 +22,12 @@ mod metrics;
 #[cfg(windows)]
 mod mf;
 mod pattern;
+#[cfg(windows)]
+mod picker;
 mod publisher;
 mod session;
+#[cfg(windows)]
+mod theme;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
@@ -223,6 +229,14 @@ fn save_key(key: &str) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::write(key_path().ok_or(std::io::ErrorKind::NotFound)?, key)
+}
+
+#[cfg(windows)]
+fn delete_key() -> std::io::Result<()> {
+    match std::fs::remove_file(key_path().ok_or(std::io::ErrorKind::NotFound)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Unix: flip `stop` on SIGINT/SIGTERM so the loop exits cleanly and the
