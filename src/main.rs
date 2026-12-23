@@ -89,6 +89,15 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // Last-resort surface: log it (stderr + file + Loki) before dying,
+            // so a double-click failure is never silent.
+            crate::log_error!("startup/publish failed: {e:#}");
+            if let Some(l) = logger::Logger::get() {
+                l.shutdown();
+            }
+            if let Some(m) = metrics::Metrics::get() {
+                m.shutdown();
+            }
             eprintln!("botchini-desktop: {e:#}");
             ExitCode::FAILURE
         }
@@ -103,6 +112,12 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     // a failed startup leaves a trace in Grafana.
     let _log = logger::Logger::init(args.loki_endpoint.clone());
     let metrics = metrics::Metrics::init(args.prom_endpoint.clone());
+    crate::log_info!(
+        "botchini-desktop starting (whip={}, window={:?})",
+        args.whip_url,
+        args.window
+    );
+    metrics.push();
     let source_label = if args.window.is_some() { "window" } else { "pattern" };
     metrics.set_stats(|s| {
         s.source = source_label.to_string();

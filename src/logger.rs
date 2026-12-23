@@ -22,6 +22,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SERVICE: &str = "botchini-desktop";
 
+/// Production defaults. The exe is run by double-click (no console, no env
+/// vars set), so observability must be on out of the box; overrides still
+/// win via `--loki-endpoint` / `BOTCHINI_LOKI_ENDPOINT`.
+pub const DEFAULT_LOKI_ENDPOINT: &str = "https://grafana-alloy.luca.codes";
+pub const DEFAULT_PROM_ENDPOINT: &str = "https://prometheus.luca.codes/api/v1/write";
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
     Debug = 0,
@@ -61,21 +67,47 @@ pub struct Logger {
     endpoint: Option<String>,
     headers: Vec<(String, String)>,
     labels: Vec<(String, String)>,
+    /// Append-only log file next to the exe (`botchini-desktop.log`).
+    /// This is the user-visible record when launched by double-click,
+    /// where stderr have nowhere to go on Windows GUI subsystem launches.
+    file: Option<std::path::PathBuf>,
     /// Set once the flusher thread should stop (process exit flush).
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Endpoint resolution: explicit arg > env > production default.
+/// The literal `off` (either source) disables shipping.
+pub fn resolve_endpoint(explicit: Option<String>, env_key: &str, default: &str) -> Option<String> {
+    let chosen = explicit
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var(env_key).ok())
+        .unwrap_or_else(|| default.to_string());
+    let chosen = chosen.trim().trim_end_matches('/').to_string();
+    if chosen.eq_ignore_ascii_case("off") || chosen.is_empty() {
+        None
+    } else {
+        Some(chosen)
+    }
+}
+
+/// `botchini-desktop.log` next to the running exe (falls back to cwd).
+pub fn default_log_file() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("botchini-desktop.log")))
+        .or_else(|| Some(std::path::PathBuf::from("botchini-desktop.log")))
+}
+
 static LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
 
 impl Logger {
-    /// Configure from CLI/env. Call once at startup. `endpoint` None plus no
-    /// `BOTCHINI_LOKI_ENDPOINT` env = stderr-only (local/dev).
+    /// Configure from CLI/env. Call once at startup. Precedence: explicit
+    /// arg > `BOTCHINI_LOKI_ENDPOINT` env > production default above.
+    /// `BOTCHINI_LOKI_ENDPOINT=off` (or `--loki-endpoint off`) disables
+    /// shipping entirely (stderr + file only) for local runs.
     pub fn init(endpoint: Option<String>) -> Arc<Logger> {
-        let endpoint = endpoint
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("BOTCHINI_LOKI_ENDPOINT").ok())
-            .map(|s| s.trim_end_matches('/').to_string());
+        let endpoint = resolve_endpoint(endpoint, "BOTCHINI_LOKI_ENDPOINT", DEFAULT_LOKI_ENDPOINT);
 
         let mut headers = Vec::new();
         if let Ok(id) = std::env::var("OTEL_EXPORTER_OTLP_CLIENT_ID") {
@@ -104,6 +136,7 @@ impl Logger {
             endpoint,
             headers,
             labels,
+            file: default_log_file(),
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
         });
@@ -145,11 +178,16 @@ impl Logger {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        // stderr copy, LoggerJSON-shaped.
-        eprintln!(
-            "{}",
-            json_line(level, ts_ns, &message, &self.labels)
-        );
+        let line = json_line(level, ts_ns, &message, &self.labels);
+        // stderr copy, LoggerJSON-shaped (console runs).
+        eprintln!("{line}");
+        // File copy: the visible record for double-click launches.
+        if let Some(path) = &self.file {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
         if self.endpoint.is_some() {
             if let Ok(mut buf) = self.buffer.lock() {
                 buf.push_back(Entry { level, ts_ns, message });

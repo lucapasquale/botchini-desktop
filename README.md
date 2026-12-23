@@ -43,6 +43,13 @@ no admin, no extra runtime.
 
 ## Usage (spike)
 
+> **Run it from a terminal, not by double-click.** The exe is a console
+> app: double-clicking it launches with no `--whip-url` and no visible
+> console, so it exits instantly and silently. Open PowerShell/Terminal
+> in the exe's folder and run the commands below. Every run also writes
+> `botchini-desktop.log` next to the exe and (by default) ships logs to
+> Loki and metrics to Prometheus — see [Observability](#observability).
+
 1. On the server page (`/screens/<guild_id>`), **From OBS** tab, create your
    stream key (it is shown only once).
 2. Save it to `stream-key.txt` next to the `.exe` (or use `--stream-key` /
@@ -81,3 +88,24 @@ the WHIP session `DELETE` on the server.
   (Windows limitation, same as Discord/OBS) — use *borderless*.
 - Minimum: Windows 10 1903+ (WGC by handle); per-app audio requires
   Windows 11 (build 20348+) with a system-loopback fallback.
+
+## Observability
+
+On by default (production endpoints baked in; CLI/env still override):
+
+- **Logs**: LoggerJSON on stderr **and** `botchini-desktop.log` next to
+  the exe, plus Loki push every 5 s / 100 lines to
+  `https://grafana-alloy.luca.codes` (`service="botchini-desktop"`).
+  Override with `--loki-endpoint` / `BOTCHINI_LOKI_ENDPOINT`; `off`
+  disables shipping (file + stderr only) for local runs.
+- **Metrics**: Prometheus remote-write every 15 s to
+  `https://prometheus.luca.codes/api/v1/write`
+  (`botchini_desktop_streaming`, `frames_sent_total`,
+  `keyframe_requests_total`, `fps`, `bitrate_kbps`, `uptime_seconds`).
+  Override with `--prom-endpoint` / `BOTCHINI_PROM_ENDPOINT`; `off`
+  disables it.
+- Cloudflare Access headers come from
+  `OTEL_EXPORTER_OTLP_CLIENT_ID` / `OTEL_EXPORTER_OTLP_CLIENT_SECRET`
+  in the environment — same credential pair the botchini server uses.
+  Without them the pushes are rejected by Cloudflare and only the local
+  file/stderr record remains.

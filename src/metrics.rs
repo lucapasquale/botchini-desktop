@@ -3,10 +3,10 @@
 //!
 //! The write path is the same one Alloy's pelican agent uses:
 //! `POST https://prometheus.luca.codes/api/v1/write` with Cloudflare
-//! Access headers. Inert unless `BOTCHINI_PROM_ENDPOINT` (or
-//! `--prom-endpoint`) is set; JSON fallback is not a thing — remote-write
-//! is protobuf-only, and the hand-rolled encoder below stays tiny by
-//! emitting only gauge samples we already hold in memory.
+//! Access headers. On by default (see `logger::DEFAULT_PROM_ENDPOINT`);
+//! `--prom-endpoint off` / `BOTCHINI_PROM_ENDPOINT=off` disables it.
+//! Remote-write is protobuf-only, and the hand-rolled encoder below
+//! stays tiny by emitting only gauge samples we already hold in memory.
 //!
 //! Series (all gauges on `job="botchini-desktop"`, labels `host` + the
 //! session dimensions below — kept low-cardinality on purpose: one host
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::logger::SERVICE;
+use crate::logger::{resolve_endpoint, DEFAULT_PROM_ENDPOINT, SERVICE};
 
 #[derive(Default, Clone)]
 pub struct SessionStats {
@@ -54,10 +54,7 @@ static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
 
 impl Metrics {
     pub fn init(endpoint: Option<String>) -> Arc<Metrics> {
-        let endpoint = endpoint
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("BOTCHINI_PROM_ENDPOINT").ok())
-            .map(|s| s.trim_end_matches('/').to_string());
+        let endpoint = resolve_endpoint(endpoint, "BOTCHINI_PROM_ENDPOINT", DEFAULT_PROM_ENDPOINT);
 
         let mut headers = Vec::new();
         if let Ok(id) = std::env::var("OTEL_EXPORTER_OTLP_CLIENT_ID") {
