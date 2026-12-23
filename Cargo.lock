@@ -190,6 +190,7 @@ dependencies = [
  "openh264",
  "opus",
  "rcgen",
+ "ring",
  "rustls",
  "serde_json",
  "str0m",
