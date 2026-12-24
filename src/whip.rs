@@ -44,6 +44,7 @@ fn err(msg: impl Into<String>) -> Box<dyn Error + Send + Sync> {
 pub fn post_offer(
     whip_url: &str,
     stream_key: &str,
+    app: Option<&str>,
     offer_sdp: &str,
 ) -> Result<WhipSession, Box<dyn Error + Send + Sync>> {
     let agent = ureq::Agent::new_with_config(
@@ -53,6 +54,7 @@ pub fn post_offer(
     );
     let resp = agent
         .post(whip_url)
+        .query_pairs(app.map(|app| ("app", app)))
         .header("Authorization", format!("Bearer {stream_key}"))
         .content_type("application/sdp")
         .send(offer_sdp)
@@ -126,7 +128,33 @@ pub fn delete_session(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
     use super::*;
+
+    #[test]
+    fn sends_the_app_name() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/whip", server.local_addr().unwrap());
+        let request = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"offer") {
+                let mut buf = [0; 1024];
+                let read = stream.read(&mut buf).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buf[..read]);
+            }
+            let reply = "HTTP/1.1 201 Created\r\nLocation: /api/whip/r/s\r\nContent-Length: 6\r\n\r\nanswer";
+            stream.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let session = post_offer(&url, "key", Some("Pokémon & Co"), "offer").unwrap();
+        assert_eq!(session.answer_sdp, "answer");
+        let request = request.join().unwrap();
+        assert!(request.starts_with("POST /api/whip?app=Pok%C3%A9mon%20%26%20Co HTTP/1.1"), "{request}");
+    }
 
     #[test]
     fn relative_location_resolves_against_origin() {

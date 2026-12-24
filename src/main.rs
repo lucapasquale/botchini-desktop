@@ -7,6 +7,8 @@
 // A double-click must not open a console next to the app
 #![windows_subsystem = "windows"]
 
+#[cfg(any(windows, test))]
+mod app_name;
 mod audio;
 mod bitrate;
 #[cfg(windows)]
@@ -183,7 +185,7 @@ fn run(args: Args) -> Result<(), BoxErr> {
     #[cfg(windows)]
     if args.list_windows {
         for w in capture::list_windows() {
-            println!("{:<28} {}", w.process, w.title);
+            println!("{:<28} {:<28} {}", w.process, app_name::of(&w).unwrap_or_default(), w.title);
         }
         return Ok(());
     }

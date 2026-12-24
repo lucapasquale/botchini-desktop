@@ -14,6 +14,9 @@ portable `.exe`.
 3. The stream ends when you press **Stop streaming**, quit the app, or close the
    shared window.
 
+The stream is named after the game or app, like *Counter-Strike 2* or *Google Chrome*, never
+after the window's title, which may be private.
+
 When the server restarts, the app reconnects by itself for up to two minutes.
 
 The app stays in the tray: click its icon to open the window, right-click it to stop the

@@ -122,7 +122,7 @@ mod tests {
     }
 
     fn window(hwnd: isize, process: &str) -> WindowInfo {
-        WindowInfo { hwnd, title: "League of Legends".into(), process: process.into(), pid: hwnd as u32 }
+        WindowInfo { hwnd, title: "League of Legends".into(), process: process.into(), path: String::new(), pid: hwnd as u32 }
     }
 
     fn start(windows: Vec<WindowInfo>) -> (Arc<Mutex<Desktop>>, LeagueCapture) {

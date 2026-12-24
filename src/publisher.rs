@@ -92,6 +92,7 @@ impl<E: Into<BoxErr>> From<E> for Failure {
 pub struct Publisher {
     pub whip_url: String,
     pub stream_key: String,
+    pub app: Option<String>,
     pub stun: Vec<String>,
     /// Zero of every media timestamp.
     pub epoch: Instant,
@@ -271,7 +272,7 @@ impl Publisher {
             eprintln!("[trace] offer setup rewritten to active");
         }
 
-        let session = whip::post_offer(&self.whip_url, &self.stream_key, &offer_sdp).map_err(|e| {
+        let session = whip::post_offer(&self.whip_url, &self.stream_key, self.app.as_deref(), &offer_sdp).map_err(|e| {
             let reason = e.to_string();
             if reason == whip::KEY_REFUSED { Failure::Fatal(e) } else { Failure::Lost(reason) }
         })?;
