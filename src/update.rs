@@ -12,6 +12,7 @@ pub const HIDDEN_ARG: &str = "--tray";
 const ASSET: &str = "botchini-desktop.exe";
 const MAX_SIZE: u64 = 100 * 1024 * 1024;
 const RESTARTED: &str = "BOTCHINI_DESKTOP_RESTARTED";
+const ANNOUNCE: &str = "BOTCHINI_DESKTOP_ANNOUNCE_UPDATE";
 
 pub struct Update {
     pub version: String,
@@ -19,10 +20,19 @@ pub struct Update {
 }
 
 impl Update {
-    pub fn restart(&self) -> std::io::Result<()> {
+    pub fn restart(&self, announce: bool) -> std::io::Result<()> {
         let args = std::env::args_os().skip(1).filter(|arg| arg != HIDDEN_ARG);
-        Command::new(&self.exe).args(args).arg(HIDDEN_ARG).env(RESTARTED, &self.version).spawn().map(drop)
+        let mut command = Command::new(&self.exe);
+        command.args(args).arg(HIDDEN_ARG).env(RESTARTED, &self.version).env_remove(ANNOUNCE);
+        if announce {
+            command.env(ANNOUNCE, &self.version);
+        }
+        command.spawn().map(drop)
     }
+}
+
+pub fn should_announce() -> bool {
+    std::env::var(ANNOUNCE).is_ok_and(|version| version == env!("CARGO_PKG_VERSION"))
 }
 
 #[derive(Debug, PartialEq)]

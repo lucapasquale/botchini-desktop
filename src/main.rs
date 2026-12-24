@@ -26,6 +26,7 @@ mod pattern;
 #[cfg(windows)]
 mod picker;
 mod publisher;
+mod quality;
 mod session;
 mod telemetry;
 #[cfg(windows)]
@@ -50,8 +51,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use quality::{Quality, Resolution, MAX_FPS};
 use session::{Config, Session, Source};
 use video::VideoConfig;
+
+#[cfg(windows)]
+const SETTINGS: &str = "settings.json";
 
 pub type BoxErr = Box<dyn Error + Send + Sync>;
 
@@ -75,13 +80,17 @@ struct Args {
     #[arg(long, default_value = "1280x720")]
     size: String,
 
-    /// Frames per second.
-    #[arg(long, default_value_t = 30)]
-    fps: u32,
+    /// Largest resolution to stream. Defaults to 1080p, or to the app's last choice.
+    #[arg(long)]
+    resolution: Option<Resolution>,
 
-    /// Video bitrate target in kbps (CBR).
-    #[arg(long, default_value_t = 6000)]
-    bitrate_kbps: u32,
+    /// Frames per second. Defaults to 60, or to the app's last choice.
+    #[arg(long)]
+    fps: Option<u32>,
+
+    /// Video bitrate target in kbps (CBR). Defaults to one that suits the resolution and fps.
+    #[arg(long)]
+    bitrate_kbps: Option<u32>,
 
     /// Seconds to publish, then stop. 0 = until interrupted (or target closes).
     #[arg(long, default_value_t = 0)]
@@ -130,6 +139,13 @@ impl Args {
             .into_iter()
             .flatten()
             .any(|endpoint| endpoint.trim().eq_ignore_ascii_case("off"))
+    }
+
+    fn quality(&self, default: Quality) -> Quality {
+        Quality {
+            resolution: self.resolution.unwrap_or(default.resolution),
+            fps: self.fps.unwrap_or(default.fps).clamp(1, MAX_FPS),
+        }
     }
 }
 
@@ -181,7 +197,9 @@ fn run(args: Args) -> Result<(), BoxErr> {
         #[cfg(windows)]
         (None, false) => {
             let (whip_url, update_url) = (args.whip_url.clone(), args.update_url.clone());
-            return ui::run(key, whip_url, update_url, args.tray, Box::new(move |key| config(&args, key)));
+            let (tray, quality) = (args.tray, args.quality(load_quality()));
+            let config = Box::new(move |key, quality| config(&args, key, quality));
+            return ui::run(key, whip_url, update_url, tray, quality, config);
         }
         _ => {
             let (width, height) = parse_size(&args.size)?;
@@ -199,20 +217,22 @@ fn run(args: Args) -> Result<(), BoxErr> {
     let session = Arc::new(Session::default());
     #[cfg(unix)]
     install_sigint(session.stop.clone());
-    session::run(config(&args, key), source, &session)?;
+    session::run(config(&args, key, args.quality(Quality::default())), source, &session)?;
     Ok(())
 }
 
-fn config(args: &Args, stream_key: String) -> Config {
+fn config(args: &Args, stream_key: String, quality: Quality) -> Config {
     Config {
         whip_url: args.whip_url.clone(),
         stream_key,
         stun: args.stun.clone(),
         video: VideoConfig {
-            fps: args.fps.clamp(1, 60),
-            bitrate_kbps: args.bitrate_kbps.clamp(100, 50_000),
+            fps: quality.fps,
+            bitrate_kbps: args.bitrate_kbps.map(|kbps| kbps.clamp(100, 50_000)),
             media_foundation: args.media_foundation,
         },
+        #[cfg(windows)]
+        resolution: quality.resolution,
         duration: (args.duration_secs > 0).then(|| Duration::from_secs(args.duration_secs)),
     }
 }
@@ -229,7 +249,22 @@ fn parse_size(s: &str) -> Result<(u32, u32), Box<dyn Error + Send + Sync>> {
 
 /// The stream key is kept next to the app.
 fn key_path() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("stream-key.txt"))
+    beside_exe("stream-key.txt")
+}
+
+fn beside_exe(name: &str) -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join(name))
+}
+
+#[cfg(windows)]
+fn load_quality() -> Quality {
+    let settings = beside_exe(SETTINGS).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+    Quality::from_json(&serde_json::from_str(&settings).unwrap_or_default())
+}
+
+#[cfg(windows)]
+fn save_quality(quality: Quality) -> std::io::Result<()> {
+    std::fs::write(beside_exe(SETTINGS).ok_or(std::io::ErrorKind::NotFound)?, quality.to_json().to_string())
 }
 
 fn load_key() -> Option<String> {
@@ -285,6 +320,15 @@ mod tests {
         assert!(disabled(&["--prom-endpoint", "OFF"]));
         assert!(!disabled(&["--loki-endpoint", "https://example.com"]));
         assert!(!disabled(&[]));
+    }
+
+    #[test]
+    fn options_win_over_saved_quality() {
+        let saved = Quality { resolution: Resolution::P720, fps: 15 };
+        let quality = |args: &[&str]| Args::parse_from([&["app"], args].concat()).quality(saved);
+        assert_eq!(quality(&[]), saved);
+        assert_eq!(quality(&["--resolution", "source"]), Quality { resolution: Resolution::Source, fps: 15 });
+        assert_eq!(quality(&["--fps", "500"]), Quality { resolution: Resolution::P720, fps: 60 });
     }
 
     #[test]

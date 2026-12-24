@@ -61,6 +61,24 @@ pub fn run(
     Err("it took too long, try again".into())
 }
 
+pub fn user_name(whip_url: &str, stream_key: &str) -> Result<String, ureq::Error> {
+    let base = whip_url.trim_end_matches('/').trim_end_matches("/api/whip");
+    let body = agent()
+        .get(format!("{base}/api/desktop/account"))
+        .header("Authorization", format!("Bearer {stream_key}"))
+        .call()?
+        .into_body()
+        .read_to_string()?;
+    let reply: Value = serde_json::from_str(&body).unwrap_or_default();
+    Ok(reply["user"].as_str().unwrap_or_default().to_owned())
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build(),
+    )
+}
+
 fn random_token() -> Result<String, BoxErr> {
     let mut bytes = [0u8; 32];
     SystemRandom::new().fill(&mut bytes).map_err(|_| "no secure random numbers")?;
@@ -107,10 +125,7 @@ fn respond(stream: &mut TcpStream, status: &str, text: &str) {
 }
 
 fn exchange(base: &str, code: &str, verifier: &str) -> Result<Login, BoxErr> {
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build(),
-    );
-    let body = agent
+    let body = agent()
         .post(format!("{base}/api/desktop/stream_key"))
         .content_type("application/json")
         .send(json!({ "code": code, "code_verifier": verifier }).to_string())
@@ -201,6 +216,25 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("expired"));
+    }
+
+    #[test]
+    fn asks_the_server_who_owns_the_key() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let whip_url = format!("http://{}/api/whip/", server.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = vec![0u8; 4096];
+            let read = stream.read(&mut request).unwrap();
+            let reply = r#"{"user":"Ana"}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
+                .unwrap();
+            String::from_utf8_lossy(&request[..read]).to_lowercase()
+        });
+        assert_eq!(user_name(&whip_url, "k").unwrap(), "Ana");
+        let request = thread.join().unwrap();
+        assert!(request.starts_with("get /api/desktop/account "));
+        assert!(request.contains("authorization: bearer k"));
     }
 
     #[test]
