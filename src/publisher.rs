@@ -30,6 +30,7 @@ pub enum Msg {
     Audio { data: Vec<u8>, position: u64 },
     /// Resolution of the stream, known once the first picture arrives.
     VideoSize(u32, u32),
+    OnGpu(bool),
     Datagram(Vec<u8>, SocketAddr),
     /// The shared window is gone.
     SourceEnded,
@@ -76,6 +77,7 @@ pub struct Stats {
     pub keyframe_requests: AtomicU64,
     pub width: AtomicU32,
     pub height: AtomicU32,
+    pub on_gpu: AtomicBool,
 }
 
 impl Publisher {
@@ -353,6 +355,7 @@ impl Publisher {
                     return Ok("the window was closed");
                 }
                 Ok(Msg::Failed(e)) => return Err(e.into()),
+                Ok(Msg::OnGpu(on)) => stats.on_gpu.store(on, Ordering::Relaxed),
                 Ok(Msg::VideoSize(width, height)) => {
                     stats.width.store(width, Ordering::Relaxed);
                     stats.height.store(height, Ordering::Relaxed);

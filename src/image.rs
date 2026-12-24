@@ -1,6 +1,6 @@
 //! Planar YUV frames, and the BGRA → I420 conversion for captured windows.
 
-/// One I420 frame (BT.601 limited range). Both dimensions are even.
+/// One I420 frame (BT.709 limited range). Both dimensions are even.
 #[derive(Clone)]
 pub struct I420 {
     pub width: usize,
@@ -136,7 +136,7 @@ fn convert_band(
         let dst = &mut y_plane[y * ow + x0..][..w];
         for (d, p) in dst.iter_mut().zip(src.chunks_exact(4)) {
             let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
-            *d = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            *d = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) as u8;
         }
     }
     for y in 0..h / 2 {
@@ -153,8 +153,8 @@ fn convert_band(
         {
             let sum = |c: usize| t[c] as i32 + t[c + 4] as i32 + b2[c] as i32 + b2[c + 4] as i32;
             let (b, g, r) = (sum(0), sum(1), sum(2));
-            *u = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
-            *v = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
+            *u = (((-26 * r - 86 * g + 112 * b + 512) >> 10) + 128) as u8;
+            *v = (((112 * r - 102 * g - 10 * b + 512) >> 10) + 128) as u8;
         }
     }
 }
@@ -180,8 +180,8 @@ mod tests {
         for (bgr, yuv) in [
             ([255, 255, 255], [235, 128, 128]),
             ([0, 0, 0], [16, 128, 128]),
-            ([0, 0, 255], [82, 90, 240]),
-            ([255, 0, 0], [41, 240, 110]),
+            ([0, 0, 255], [63, 102, 240]),
+            ([255, 0, 0], [32, 240, 118]),
         ] {
             let mut out = I420::black(16, 16);
             draw_bgra(&solid(17, 17, bgr), 17, 17, &mut out);

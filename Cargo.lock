@@ -189,6 +189,7 @@ dependencies = [
  "dimpl",
  "embed-manifest",
  "openh264",
+ "openh264-sys2",
  "opus",
  "rcgen",
  "ring",
