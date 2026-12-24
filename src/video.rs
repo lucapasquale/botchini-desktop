@@ -69,7 +69,7 @@ pub fn run(
                 let _ = out.send(Msg::OnGpu(encoder.on_gpu()));
             }
             for AccessUnit { data, key, pts } in units {
-                if out.send(Msg::Video { data, pts, key }).is_err() {
+                if out.send(Msg::Video { data, pts, key, queued: Instant::now() }).is_err() {
                     return Ok(());
                 }
             }

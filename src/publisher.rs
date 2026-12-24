@@ -24,8 +24,8 @@ use crate::BoxErr;
 
 /// Everything the publish loop reacts to, from the capture, encoder and network threads.
 pub enum Msg {
-    /// Annex-B access unit, and its time since the session epoch.
-    Video { data: Vec<u8>, pts: Duration, key: bool },
+    /// Annex-B access unit, its time since the session epoch, and when it was queued.
+    Video { data: Vec<u8>, pts: Duration, key: bool, queued: Instant },
     /// Opus packet, and its position in 48 kHz samples since the session epoch.
     Audio { data: Vec<u8>, position: u64 },
     /// Resolution of the stream, known once the first picture arrives.
@@ -44,6 +44,37 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_FOR: Duration = Duration::from_secs(120);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
+
+const MAX_QUEUED: Duration = Duration::from_millis(500);
+const REPORT_EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Gate {
+    open: bool,
+    skipped: u32,
+}
+
+enum Verdict {
+    Send { skipped: u32 },
+    Skip { ask_keyframe: bool },
+}
+
+impl Gate {
+    fn check(&mut self, key: bool, waited: Duration) -> Verdict {
+        if waited > MAX_QUEUED {
+            let ask_keyframe = self.open || key;
+            self.open = false;
+            self.skipped += 1;
+            return Verdict::Skip { ask_keyframe };
+        }
+        if !self.open && !key {
+            self.skipped += u32::from(self.skipped > 0);
+            return Verdict::Skip { ask_keyframe: false };
+        }
+        self.open = true;
+        Verdict::Send { skipped: std::mem::take(&mut self.skipped) }
+    }
+}
 
 enum Failure {
     ServerClosed,
@@ -292,7 +323,9 @@ impl Publisher {
 
         let trace = std::env::var("BD_TRACE").is_ok();
         // Video only makes sense to the server from a keyframe on
-        let mut started = false;
+        let mut gate = Gate::default();
+        let mut unreported = 0;
+        let mut reported_at: Option<Instant> = None;
         let mut lost_at = Some((Instant::now(), CONNECT_TIMEOUT));
 
         loop {
@@ -372,17 +405,32 @@ impl Publisher {
                         continue;
                     }
                 }
-                Ok(Msg::Video { data, pts, key }) => {
-                    if stats.connected.load(Ordering::Relaxed) && (started || key) {
-                        started = true;
-                        let bytes = data.len() as u64;
-                        let time = MediaTime::new((pts.as_secs_f64() * video_freq.get() as f64) as u64, video_freq);
-                        rtc.writer(video_mid)
-                            .ok_or("video writer gone")?
-                            .write(video_pt, self.epoch + pts, time, Arc::<[u8]>::from(data))
-                            .map_err(|e| format!("write video: {e}"))?;
-                        stats.video_frames.fetch_add(1, Ordering::Relaxed);
-                        stats.video_bytes.fetch_add(bytes, Ordering::Relaxed);
+                Ok(Msg::Video { data, pts, key, queued }) => {
+                    if stats.connected.load(Ordering::Relaxed) {
+                        match gate.check(key, queued.elapsed()) {
+                            Verdict::Skip { ask_keyframe } => {
+                                if ask_keyframe {
+                                    self.keyframe.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Verdict::Send { skipped } => {
+                                unreported += skipped;
+                                if unreported > 0 && reported_at.is_none_or(|at| at.elapsed() > REPORT_EVERY) {
+                                    crate::log_warn!("the upload is too slow, skipped {unreported} frames");
+                                    unreported = 0;
+                                    reported_at = Some(Instant::now());
+                                }
+                                let bytes = data.len() as u64;
+                                let time =
+                                    MediaTime::new((pts.as_secs_f64() * video_freq.get() as f64) as u64, video_freq);
+                                rtc.writer(video_mid)
+                                    .ok_or("video writer gone")?
+                                    .write(video_pt, self.epoch + pts, time, Arc::<[u8]>::from(data))
+                                    .map_err(|e| format!("write video: {e}"))?;
+                                stats.video_frames.fetch_add(1, Ordering::Relaxed);
+                                stats.video_bytes.fetch_add(bytes, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
                 Ok(Msg::Audio { data, position }) => {
@@ -626,5 +674,32 @@ fn srflx_candidate(
             Ok(Some(c))
         }
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRESH: Duration = Duration::from_millis(20);
+    const LATE: Duration = Duration::from_millis(600);
+
+    #[test]
+    fn starts_on_a_keyframe() {
+        let mut gate = Gate::default();
+        assert!(matches!(gate.check(false, FRESH), Verdict::Skip { ask_keyframe: false }));
+        assert!(matches!(gate.check(true, FRESH), Verdict::Send { skipped: 0 }));
+        assert!(matches!(gate.check(false, FRESH), Verdict::Send { skipped: 0 }));
+    }
+
+    #[test]
+    fn skips_late_frames_until_a_fresh_keyframe() {
+        let mut gate = Gate::default();
+        gate.check(true, FRESH);
+        assert!(matches!(gate.check(false, LATE), Verdict::Skip { ask_keyframe: true }));
+        assert!(matches!(gate.check(false, LATE), Verdict::Skip { ask_keyframe: false }));
+        assert!(matches!(gate.check(true, LATE), Verdict::Skip { ask_keyframe: true }));
+        assert!(matches!(gate.check(false, FRESH), Verdict::Skip { ask_keyframe: false }));
+        assert!(matches!(gate.check(true, FRESH), Verdict::Send { skipped: 4 }));
     }
 }
