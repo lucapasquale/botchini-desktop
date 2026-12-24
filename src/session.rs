@@ -28,6 +28,8 @@ pub struct Config {
     pub video: VideoConfig,
     #[cfg(windows)]
     pub resolution: crate::quality::Resolution,
+    #[cfg(windows)]
+    pub hide_border: bool,
     /// Stops by itself after this long.
     pub duration: Option<Duration>,
 }
@@ -40,6 +42,8 @@ pub struct Session {
     /// `Ok` once the audio flows, `Err` with the reason there is none.
     pub audio: Mutex<Option<Result<(), String>>>,
     pub title: Mutex<Option<String>>,
+    #[cfg(windows)]
+    pub covered: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -146,15 +150,26 @@ fn capture_window(
     use crate::capture::{list_windows, monitor_size, Size, WindowCapture};
 
     let (fps, limit) = (config.video.fps, config.resolution.limit());
+    let on_screen = config.hide_border
+        && crate::screen::check(window)
+            .inspect_err(|e| crate::log_warn!("could not hide the border: {e}"))
+            .is_ok();
+    let covered = session.covered.clone();
+    let capture = move |window: &crate::window::WindowInfo, size| {
+        if on_screen {
+            return Ok(WindowCapture::start_on_screen(window, size, fps, covered.clone()));
+        }
+        WindowCapture::start(window, size, fps)
+    };
     if !crate::league::is_league(window) {
-        return Ok(Box::new(WindowCapture::start(window, Size::UpTo(limit.0, limit.1), fps)?));
+        return Ok(Box::new(capture(window, Size::UpTo(limit.0, limit.1))?));
     }
     let (session, audio_pid) = (session.clone(), audio_pid.clone());
     let (width, height) = config.resolution.canvas(monitor_size(window).unwrap_or((1920, 1080)));
     Ok(Box::new(crate::league::LeagueCapture::start(
         window,
         Box::new(list_windows),
-        Box::new(move |window| Ok(Box::new(WindowCapture::start(window, Size::Exactly(width, height), fps)?))),
+        Box::new(move |window| Ok(Box::new(capture(window, Size::Exactly(width, height))?))),
         Box::new(move |window| {
             audio_pid.store(window.pid, Ordering::Relaxed);
             *session.title.lock().unwrap() = Some(window.title.clone());

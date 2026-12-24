@@ -55,6 +55,33 @@ pub fn draw_bgra(bgra: &[u8], w: usize, h: usize, out: &mut I420) {
     convert(&scaled, dw * 4, out, x, y, dw, dh);
 }
 
+#[cfg(any(windows, test))]
+pub struct CursorImage {
+    pub width: usize,
+    pub height: usize,
+    pub on_black: Vec<u8>,
+    pub on_white: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+pub fn draw_cursor(bgra: &mut [u8], w: usize, h: usize, cursor: &CursorImage, x: i32, y: i32) {
+    for row in 0..cursor.height {
+        for column in 0..cursor.width {
+            let (px, py) = (x + column as i32, y + row as i32);
+            if px < 0 || py < 0 || px as usize >= w || py as usize >= h {
+                continue;
+            }
+            let from = (row * cursor.width + column) * 4;
+            let to = (py as usize * w + px as usize) * 4;
+            for c in 0..3 {
+                let (black, white) = (cursor.on_black[from + c] as i32, cursor.on_white[from + c] as i32);
+                let behind = bgra[to + c] as i32 * (white - black) / 255;
+                bgra[to + c] = (black + behind).clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
 /// Bilinear resize of a packed BGRA picture.
 fn scale_bgra(src: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> Vec<u8> {
     // Source position of each output pixel center, in 1/256 of a pixel
@@ -201,6 +228,21 @@ mod tests {
         // Back to a shape that fills the frame: no trace of the bars is left
         draw_bgra(&solid(128, 64, [255, 255, 255]), 128, 64, &mut out);
         assert!(out.planes().0.iter().all(|&y| y == 235));
+    }
+
+    #[test]
+    fn cursor_blends_and_stays_inside_the_picture() {
+        let gray = |values: [u8; 4]| values.iter().flat_map(|&v| [v, v, v, 0]).collect::<Vec<u8>>();
+        let cursor =
+            CursorImage { width: 4, height: 1, on_black: gray([0, 255, 50, 0]), on_white: gray([255, 0, 178, 0]) };
+        let mut picture = solid(4, 2, [100, 100, 100]);
+        draw_cursor(&mut picture, 4, 2, &cursor, 0, 1);
+        let row: Vec<u8> = picture[16..].chunks(4).map(|px| px[0]).collect();
+        assert_eq!(row, [100, 155, 100, 0]);
+        assert_eq!(picture[..16], solid(4, 1, [100, 100, 100]));
+        for (x, y) in [(-3, 0), (3, 1), (-9, -9), (9, 9)] {
+            draw_cursor(&mut picture, 4, 2, &cursor, x, y);
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::{ShellExecuteW, NINF_KEY, NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::capture::list_windows;
+use crate::capture::{can_hide_border, list_windows};
 use crate::login::{self, Login};
 use crate::quality::{Quality, Resolution, FRAME_RATES};
 use crate::session::{self, Config, Session, Source};
@@ -515,7 +515,11 @@ impl Ui {
 
     fn refresh(&mut self) {
         self.list_windows();
-        self.set_status(PICK_A_WINDOW);
+        self.set_status(&if can_hide_border() {
+            PICK_A_WINDOW.to_owned()
+        } else {
+            format!("{PICK_A_WINDOW}\r\nNotifications and overlays on top of it will show.")
+        });
     }
 
     fn list_windows(&self) {
@@ -631,7 +635,8 @@ impl Ui {
         };
 
         let session = Arc::new(Session::default());
-        let config = (self.config)(key, self.quality);
+        let mut config = (self.config)(key, self.quality);
+        config.hide_border = config.hide_border && self.show_in_captures(false);
         let title = window.title.clone();
         let thread = {
             let session = session.clone();
@@ -733,6 +738,13 @@ impl Ui {
         self.focus();
     }
 
+    fn show_in_captures(&self, shown: bool) -> bool {
+        let affinity = if shown { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+        unsafe { SetWindowDisplayAffinity(self.window, affinity) }
+            .inspect_err(|e| crate::log_warn!("could not change if captures show the app: {e}"))
+            .is_ok()
+    }
+
     fn show_progress(&mut self) {
         let Some(running) = &mut self.running else { return };
         let stats = &running.session.stats;
@@ -756,6 +768,14 @@ impl Ui {
         let fps = running.counted.replace((Instant::now(), frames)).map_or(String::new(), |(at, before)| {
             format!(" at {:.0} fps", (frames - before) as f64 / at.elapsed().as_secs_f64())
         });
+        if running.session.covered.load(Ordering::Relaxed) {
+            let text = format!(
+                "LIVE {:02}:{:02}, picture paused: the window is minimized or behind another\r\n{audio}",
+                live / 60,
+                live % 60,
+            );
+            return self.set_status(&text);
+        }
         let text = format!(
             "LIVE {:02}:{:02}, {}x{}{fps} on the {}: {}\r\n{audio}",
             live / 60,
@@ -777,6 +797,7 @@ impl Ui {
         if self.closing {
             return unsafe { PostQuitMessage(0) };
         }
+        self.show_in_captures(true);
         self.tray.set_live(None);
         self.set_streaming(false);
         self.list_windows();

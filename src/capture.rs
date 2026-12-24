@@ -30,6 +30,7 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use crate::image::{draw_bgra, fit, I420};
+use crate::screen::ScreenCapture;
 use crate::video::VideoSource;
 use crate::window::WindowInfo;
 use crate::BoxErr;
@@ -125,7 +126,7 @@ fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-fn window_pid(hwnd: HWND) -> u32 {
+pub fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
@@ -169,15 +170,36 @@ struct Picture {
 }
 
 #[derive(Clone, Default)]
-struct Shared {
+pub struct Shared {
     picture: Arc<Mutex<Picture>>,
-    closed: Arc<AtomicBool>,
-    gap: Duration,
+    pub closed: Arc<AtomicBool>,
+    pub gap: Duration,
+}
+
+impl Shared {
+    pub fn store(&self, rows: &[u8], pitch: usize, width: usize, height: usize, finish: impl FnOnce(&mut [u8])) {
+        let mut picture = self.picture.lock().unwrap();
+        picture.bgra.clear();
+        for row in rows.chunks(pitch).take(height) {
+            picture.bgra.extend_from_slice(&row[..width * 4]);
+        }
+        finish(&mut picture.bgra);
+        (picture.width, picture.height, picture.fresh) = (width, height, true);
+    }
+}
+
+enum Control {
+    Window(Option<CaptureControl<Handler, BoxErr>>),
+    Screen { capture: ScreenCapture, window: WindowInfo, fps: u32 },
+}
+
+pub fn can_hide_border() -> bool {
+    GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false)
 }
 
 pub struct WindowCapture {
     shared: Shared,
-    control: Option<CaptureControl<Handler, BoxErr>>,
+    control: Control,
     picture: Picture,
     size: Size,
 }
@@ -185,10 +207,8 @@ pub struct WindowCapture {
 impl WindowCapture {
     pub fn start(window: &WindowInfo, size: Size, fps: u32) -> Result<Self, BoxErr> {
         // Hiding the yellow border needs Windows 11, and asking for it before that is an error
-        let border = match GraphicsCaptureApi::is_border_settings_supported() {
-            Ok(true) => DrawBorderSettings::WithoutBorder,
-            _ => DrawBorderSettings::Default,
-        };
+        let border =
+            if can_hide_border() { DrawBorderSettings::WithoutBorder } else { DrawBorderSettings::Default };
         let shared = Shared { gap: frame_gap(fps), ..Default::default() };
         let settings = Settings::new(
             Window::from_raw_hwnd(window.hwnd as *mut _),
@@ -202,13 +222,34 @@ impl WindowCapture {
         );
         let control = Handler::start_free_threaded(settings)
             .map_err(|e| format!("could not capture the window: {e}"))?;
-        Ok(Self { shared, control: Some(control), picture: Picture::default(), size })
+        Ok(Self { shared, control: Control::Window(Some(control)), picture: Picture::default(), size })
+    }
+
+    pub fn start_on_screen(window: &WindowInfo, size: Size, fps: u32, covered: Arc<AtomicBool>) -> Self {
+        let shared = Shared { gap: frame_gap(fps), ..Default::default() };
+        let capture = ScreenCapture::start(window, shared.clone(), covered);
+        let control = Control::Screen { capture, window: window.clone(), fps };
+        Self { shared, control, picture: Picture::default(), size }
     }
 }
 
 impl VideoSource for WindowCapture {
     fn update(&mut self, image: &mut Option<I420>, _elapsed: Duration) -> bool {
-        let finished = self.control.as_ref().is_none_or(|c| c.is_finished());
+        if let Control::Screen { capture, window, fps } = &self.control
+            && capture.gave_up()
+        {
+            match Self::start(window, self.size, *fps) {
+                Ok(capture) => *self = capture,
+                Err(e) => {
+                    crate::log_warn!("{e}");
+                    return false;
+                }
+            }
+        }
+        let finished = match &self.control {
+            Control::Window(control) => control.as_ref().is_none_or(|c| c.is_finished()),
+            Control::Screen { capture, .. } => capture.is_finished(),
+        };
         if finished || self.shared.closed.load(Ordering::Relaxed) {
             return false;
         }
@@ -236,7 +277,9 @@ impl VideoSource for WindowCapture {
 
 impl Drop for WindowCapture {
     fn drop(&mut self) {
-        if let Some(Err(e)) = self.control.take().map(|c| c.stop()) {
+        if let Control::Window(control) = &mut self.control
+            && let Some(Err(e)) = control.take().map(|c| c.stop())
+        {
             crate::log_warn!("stopping the capture: {e}");
         }
     }
@@ -264,14 +307,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let mut buffer = frame.buffer()?;
         let (width, height) = (buffer.width() as usize, buffer.height() as usize);
         let pitch = buffer.row_pitch() as usize;
-        let rows = buffer.as_raw_buffer();
-
-        let mut picture = self.shared.picture.lock().unwrap();
-        picture.bgra.clear();
-        for row in rows.chunks(pitch).take(height) {
-            picture.bgra.extend_from_slice(&row[..width * 4]);
-        }
-        (picture.width, picture.height, picture.fresh) = (width, height, true);
+        self.shared.store(buffer.as_raw_buffer(), pitch, width, height, |_| {});
         Ok(())
     }
 

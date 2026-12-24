@@ -30,6 +30,8 @@ mod pattern;
 mod picker;
 mod publisher;
 mod quality;
+#[cfg(windows)]
+mod screen;
 mod session;
 mod telemetry;
 #[cfg(windows)]
@@ -90,6 +92,11 @@ struct Args {
     /// Frames per second. Defaults to 60, or to the app's last choice.
     #[arg(long)]
     fps: Option<u32>,
+
+    /// Windows only: capture the screen under the window, as Windows 10 always does to avoid its
+    /// yellow border. Notifications and overlays on top of the window show in the stream.
+    #[arg(long)]
+    hide_border: bool,
 
     /// Video bitrate target in kbps (CBR). Defaults to one that suits the resolution and fps.
     #[arg(long)]
@@ -240,6 +247,8 @@ fn config(args: &Args, stream_key: String, quality: Quality) -> Config {
         },
         #[cfg(windows)]
         resolution: quality.resolution,
+        #[cfg(windows)]
+        hide_border: args.hide_border || !capture::can_hide_border(),
         duration: (args.duration_secs > 0).then(|| Duration::from_secs(args.duration_secs)),
     }
 }

@@ -52,7 +52,10 @@ resolution.
 
 ## Limits
 
-- Windows 10 2004 or newer. The yellow capture border can only be hidden on Windows 11.
+- Windows 10 2004 or newer. Windows 10 draws a yellow border around a captured window, so there
+  the app captures the screen where the window is instead. Notifications, overlays and the
+  Alt+Tab switcher show in the stream when they are on top of it, and the picture pauses while
+  the window is minimized or behind another one. `--hide-border` does the same on Windows 11.
 - Exclusive fullscreen games can't be captured, use borderless. A minimized window
   freezes on its last picture.
 - The video is encoded on the GPU (NVIDIA, AMD or Intel), or on the CPU when that fails, which
@@ -85,6 +88,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `bitrate.rs` | Lowers the bitrate when the upload can't keep up, and raises it back |
 | `league.rs` | Follows League from the client to the game and back |
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
+| `screen.rs` | Screen capture without the yellow border, for Windows 10 |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
 | `publisher.rs`, `whip.rs` | WebRTC connection and WHIP requests |
 | `logger.rs`, `telemetry.rs` | Log file, logs and metrics sent to the server |
