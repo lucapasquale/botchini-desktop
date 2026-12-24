@@ -190,7 +190,7 @@ impl Shared {
 
 enum Control {
     Window(Option<CaptureControl<Handler, BoxErr>>),
-    Screen(ScreenCapture),
+    Screen { capture: ScreenCapture, window: WindowInfo, fps: u32 },
 }
 
 pub fn can_hide_border() -> bool {
@@ -227,16 +227,28 @@ impl WindowCapture {
 
     pub fn start_on_screen(window: &WindowInfo, size: Size, fps: u32, covered: Arc<AtomicBool>) -> Self {
         let shared = Shared { gap: frame_gap(fps), ..Default::default() };
-        let control = Control::Screen(ScreenCapture::start(window, shared.clone(), covered));
+        let capture = ScreenCapture::start(window, shared.clone(), covered);
+        let control = Control::Screen { capture, window: window.clone(), fps };
         Self { shared, control, picture: Picture::default(), size }
     }
 }
 
 impl VideoSource for WindowCapture {
     fn update(&mut self, image: &mut Option<I420>, _elapsed: Duration) -> bool {
+        if let Control::Screen { capture, window, fps } = &self.control
+            && capture.gave_up()
+        {
+            match Self::start(window, self.size, *fps) {
+                Ok(capture) => *self = capture,
+                Err(e) => {
+                    crate::log_warn!("{e}");
+                    return false;
+                }
+            }
+        }
         let finished = match &self.control {
             Control::Window(control) => control.as_ref().is_none_or(|c| c.is_finished()),
-            Control::Screen(screen) => screen.is_finished(),
+            Control::Screen { capture, .. } => capture.is_finished(),
         };
         if finished || self.shared.closed.load(Ordering::Relaxed) {
             return false;

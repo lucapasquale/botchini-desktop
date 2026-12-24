@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, E_ACCESSDENIED, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -19,20 +19,32 @@ use crate::BoxErr;
 const COVERED_POLL: Duration = Duration::from_millis(50);
 const SETTLE: Duration = Duration::from_millis(300);
 const RETRY: Duration = Duration::from_millis(500);
+const GIVE_UP: Duration = Duration::from_secs(10);
 const FRAME_WAIT_MS: u32 = 100;
 const NOT_ROTATED: i32 = 1;
 
 pub struct ScreenCapture {
     stop: Arc<AtomicBool>,
+    gave_up: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ScreenCapture {
     pub fn start(window: &WindowInfo, shared: Shared, covered: Arc<AtomicBool>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (hwnd, stopped) = (window.hwnd, stop.clone());
-        let thread = std::thread::spawn(move || run(HWND(hwnd as *mut _), &shared, &covered, &stopped));
-        Self { stop, thread: Some(thread) }
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let (hwnd, stopped, failed) = (window.hwnd, stop.clone(), gave_up.clone());
+        let thread = std::thread::spawn(move || {
+            if let Err(e) = run(HWND(hwnd as *mut _), &shared, &covered, &stopped) {
+                crate::log_warn!("could not capture the screen: {e}");
+                failed.store(true, Ordering::Relaxed);
+            }
+        });
+        Self { stop, gave_up, thread: Some(thread) }
+    }
+
+    pub fn gave_up(&self) -> bool {
+        self.gave_up.load(Ordering::Relaxed)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -59,22 +71,23 @@ pub fn check(window: &WindowInfo) -> Result<(), BoxErr> {
     .unwrap_or_else(|_| Err("the screen capture crashed".into()))
 }
 
-fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) {
+fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) -> Result<(), BoxErr> {
     use_real_pixels();
     let mut screen: Option<Screen> = None;
     let mut cursor = Cursor::default();
     let mut clear_at = Instant::now();
     let mut next = Instant::now();
-    let mut failing = false;
+    let mut failing_since: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
             shared.closed.store(true, Ordering::Relaxed);
-            return;
+            return Ok(());
         }
         if !in_view(window) {
             covered.store(true, Ordering::Relaxed);
             screen = None;
+            failing_since = None;
             clear_at = Instant::now() + SETTLE;
         }
         if Instant::now() < clear_at {
@@ -91,8 +104,10 @@ fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) {
             match Screen::open(monitor) {
                 Ok(opened) => screen = Some(opened),
                 Err(e) => {
-                    if !std::mem::replace(&mut failing, true) {
-                        crate::log_warn!("could not capture the screen, trying again: {e}");
+                    if is_locked(&e) {
+                        failing_since = None;
+                    } else if failing_since.get_or_insert_with(Instant::now).elapsed() > GIVE_UP {
+                        return Err(e);
                     }
                     std::thread::sleep(RETRY);
                     continue;
@@ -103,16 +118,20 @@ fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) {
         next = Instant::now() + shared.gap;
         match screen.as_mut().map(|screen| screen.grab(window, shared, &mut cursor)) {
             Some(Err(e)) => {
-                if !std::mem::replace(&mut failing, true) {
-                    crate::log_warn!("lost the screen capture, starting it again: {e}");
+                if failing_since.get_or_insert_with(Instant::now).elapsed() > GIVE_UP {
+                    return Err(e);
                 }
                 screen = None;
                 std::thread::sleep(COVERED_POLL);
             }
-            Some(Ok(true)) => failing = false,
-            _ => {}
+            _ => failing_since = None,
         }
     }
+    Ok(())
+}
+
+fn is_locked(error: &BoxErr) -> bool {
+    matches!(error.downcast_ref(), Some(Error::WindowsError(e)) if e.code() == E_ACCESSDENIED)
 }
 
 fn use_real_pixels() {
@@ -206,21 +225,21 @@ impl Screen {
         Ok(Self { monitor, area: info.rcMonitor, duplication, started: false })
     }
 
-    fn grab(&mut self, window: HWND, shared: &Shared, cursor: &mut Cursor) -> Result<bool, BoxErr> {
+    fn grab(&mut self, window: HWND, shared: &Shared, cursor: &mut Cursor) -> Result<(), BoxErr> {
         let mut frame = match self.duplication.acquire_next_frame(FRAME_WAIT_MS) {
-            Err(Error::Timeout) => return Ok(false),
+            Err(Error::Timeout) => return Ok(()),
             frame => frame?,
         };
         self.started |= frame.frame_info().LastPresentTime != 0;
         if !self.started || !in_view(window) {
-            return Ok(false);
+            return Ok(());
         }
         let screen = RECT {
             right: self.area.right.min(self.area.left + frame.width() as i32),
             bottom: self.area.bottom.min(self.area.top + frame.height() as i32),
             ..self.area
         };
-        let Some(crop) = overlap(&bounds(window), &screen) else { return Ok(false) };
+        let Some(crop) = overlap(&bounds(window), &screen) else { return Ok(()) };
         let mut buffer = frame.buffer_crop(
             (crop.left - screen.left) as u32,
             (crop.top - screen.top) as u32,
@@ -234,7 +253,7 @@ impl Screen {
                 draw_cursor(bgra, width, height, image, x - crop.left, y - crop.top);
             }
         });
-        Ok(true)
+        Ok(())
     }
 }
 

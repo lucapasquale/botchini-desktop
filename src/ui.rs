@@ -645,7 +645,8 @@ impl Ui {
         };
 
         let session = Arc::new(Session::default());
-        let config = (self.config)(key, self.quality);
+        let hide_border = self.quality.hide_border && self.show_in_captures(false);
+        let config = (self.config)(key, Quality { hide_border, ..self.quality });
         let title = window.title.clone();
         let thread = {
             let session = session.clone();
@@ -661,7 +662,6 @@ impl Ui {
                 result
             })
         };
-        self.show_in_captures(!self.quality.hide_border);
         self.tray.set_live(Some(title.clone()));
         self.running = Some(Running { session, thread, title, live_since: None, counted: None });
         self.set_streaming(true);
@@ -748,11 +748,11 @@ impl Ui {
         self.focus();
     }
 
-    fn show_in_captures(&self, shown: bool) {
+    fn show_in_captures(&self, shown: bool) -> bool {
         let affinity = if shown { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
-        if let Err(e) = unsafe { SetWindowDisplayAffinity(self.window, affinity) } {
-            crate::log_warn!("could not change if captures show the app: {e}");
-        }
+        unsafe { SetWindowDisplayAffinity(self.window, affinity) }
+            .inspect_err(|e| crate::log_warn!("could not change if captures show the app: {e}"))
+            .is_ok()
     }
 
     fn show_progress(&mut self) {
