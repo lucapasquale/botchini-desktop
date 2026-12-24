@@ -52,11 +52,10 @@ resolution.
 
 ## Limits
 
-- Windows 10 2004 or newer. Windows 10 draws a yellow border around the shared window. **Hide
-  yellow border** (`--hide-border`) avoids it by capturing the screen where the window is, so
-  notifications, overlays and the Alt+Tab switcher show in the stream when they are on top of it.
-  The picture pauses while the window is minimized or behind another one. Windows 11 needs none
-  of this.
+- Windows 10 2004 or newer. Windows 10 draws a yellow border around a captured window, so there
+  the app captures the screen where the window is instead. Notifications, overlays and the
+  Alt+Tab switcher show in the stream when they are on top of it, and the picture pauses while
+  the window is minimized or behind another one. `--hide-border` does the same on Windows 11.
 - Exclusive fullscreen games can't be captured, use borderless. A minimized window
   freezes on its last picture.
 - The video is encoded on the GPU (NVIDIA, AMD or Intel), or on the CPU when that fails, which

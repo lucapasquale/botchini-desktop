@@ -31,7 +31,6 @@ const ID_REFRESH: usize = 3;
 const ID_LOGIN: usize = 4;
 const ID_RESOLUTION: usize = 20;
 const ID_FPS: usize = 30;
-const ID_HIDE_BORDER: usize = 40;
 const RESOLUTIONS: [(Resolution, PCWSTR); 3] =
     [(Resolution::P720, w!("720p")), (Resolution::P1080, w!("1080p")), (Resolution::Source, w!("Source"))];
 const FPS_LABELS: [PCWSTR; 3] = [w!("15 fps"), w!("30 fps"), w!("60 fps")];
@@ -132,10 +131,8 @@ pub fn run(
         }
 
         picker::register()?;
-        let offer_hide_border = quality.hide_border || !can_hide_border();
-        let shift = if offer_hide_border { 42 } else { 0 };
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(570 + shift) };
+        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(570) };
         AdjustWindowRectEx(&mut rect, style, false, WS_EX_TOOLWINDOW)?;
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -191,19 +188,11 @@ pub fn run(
             check(choice, fps == quality.fps);
             choices.push(choice);
         }
-        if offer_hide_border {
-            let choice = control(
-                button, w!("Hide yellow border (stream shows notifications and overlays)"),
-                tab | WS_GROUP.0 | BS_AUTOCHECKBOX as u32 | BS_PUSHLIKE as u32, (16, 444, 488, 30), ID_HIDE_BORDER, strong,
-            )?;
-            check(choice, quality.hide_border);
-            choices.push(choice);
-        }
-        let start = control(button, w!("Start streaming"), tab | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32, (16, 448 + shift, 488, 42), ID_START, strong)?;
-        let status = control(label, w!(""), SS_NOPREFIX_STYLE, (16, 500 + shift, 488, 40), 0, text)?;
-        let user = control(label, w!(""), SS_NOPREFIX_STYLE | SS_ENDELLIPSIS_STYLE, (16, 546 + shift, 380, 16), 0, small)?;
+        let start = control(button, w!("Start streaming"), tab | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32, (16, 448, 488, 42), ID_START, strong)?;
+        let status = control(label, w!(""), SS_NOPREFIX_STYLE, (16, 500, 488, 40), 0, text)?;
+        let user = control(label, w!(""), SS_NOPREFIX_STYLE | SS_ENDELLIPSIS_STYLE, (16, 546, 380, 16), 0, small)?;
         let version = HSTRING::from(concat!("v", env!("CARGO_PKG_VERSION")));
-        let version = control(label, PCWSTR(version.as_ptr()), SS_RIGHT_STYLE, (404, 546 + shift, 100, 16), 0, small)?;
+        let version = control(label, PCWSTR(version.as_ptr()), SS_RIGHT_STYLE, (404, 546, 100, 16), 0, small)?;
         let _ = ShowWindow(version, SW_SHOW);
 
         theme::set_text_color(brand, theme::BRAND);
@@ -313,9 +302,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     }
                     (id, BN_CLICKED) if (ID_FPS..ID_FPS + FRAME_RATES.len()).contains(&id) => {
                         ui.set_quality(Quality { fps: FRAME_RATES[id - ID_FPS], ..ui.quality });
-                    }
-                    (ID_HIDE_BORDER, BN_CLICKED) => {
-                        ui.set_quality(Quality { hide_border: !ui.quality.hide_border, ..ui.quality });
                     }
                     (ID_LIST, LBN_DBLCLK) if ui.running.is_none() => ui.toggle(),
                     _ => return false,
@@ -529,7 +515,11 @@ impl Ui {
 
     fn refresh(&mut self) {
         self.list_windows();
-        self.set_status(PICK_A_WINDOW);
+        self.set_status(&if can_hide_border() {
+            PICK_A_WINDOW.to_owned()
+        } else {
+            format!("{PICK_A_WINDOW}\r\nNotifications and overlays on top of it will show.")
+        });
     }
 
     fn list_windows(&self) {
@@ -645,8 +635,8 @@ impl Ui {
         };
 
         let session = Arc::new(Session::default());
-        let hide_border = self.quality.hide_border && self.show_in_captures(false);
-        let config = (self.config)(key, Quality { hide_border, ..self.quality });
+        let mut config = (self.config)(key, self.quality);
+        config.hide_border = config.hide_border && self.show_in_captures(false);
         let title = window.title.clone();
         let thread = {
             let session = session.clone();
