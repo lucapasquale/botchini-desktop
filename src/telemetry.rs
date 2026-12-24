@@ -27,6 +27,7 @@ struct Counters {
     frames: u64,
     bytes: u64,
     keyframe_requests: u64,
+    frames_skipped: u64,
 }
 
 struct Current {
@@ -168,6 +169,7 @@ impl Current {
             frames: stats.video_frames.load(Ordering::Relaxed),
             bytes: stats.video_bytes.load(Ordering::Relaxed),
             keyframe_requests: stats.keyframe_requests.load(Ordering::Relaxed),
+            frames_skipped: stats.frames_skipped.load(Ordering::Relaxed),
         };
         let Some(last) = self.last else {
             self.last = Some(counters);
@@ -184,6 +186,11 @@ impl Current {
             "kbps": (counters.bytes - last.bytes) as f64 * 8.0 / 1000.0 / seconds,
             "height": stats.height.load(Ordering::Relaxed),
             "keyframe_requests": counters.keyframe_requests - last.keyframe_requests,
+            "target_kbps": stats.target_kbps.load(Ordering::Relaxed),
+            "frames_skipped": counters.frames_skipped - last.frames_skipped,
+            "packet_loss_percent": stats.max_loss_permille.swap(0, Ordering::Relaxed) as f64 / 10.0,
+            "rtt_ms": stats.rtt_ms.load(Ordering::Relaxed),
+            "queue_ms": stats.max_queued_ms.swap(0, Ordering::Relaxed),
         }))
     }
 }
@@ -313,9 +320,24 @@ mod tests {
         session.stats.video_bytes.store(5_000_000, Ordering::Relaxed);
         session.stats.keyframe_requests.store(2, Ordering::Relaxed);
         session.stats.height.store(1080, Ordering::Relaxed);
+        session.stats.target_kbps.store(6000, Ordering::Relaxed);
+        session.stats.frames_skipped.store(7, Ordering::Relaxed);
+        session.stats.max_loss_permille.store(125, Ordering::Relaxed);
+        session.stats.rtt_ms.store(40, Ordering::Relaxed);
+        session.stats.max_queued_ms.store(300, Ordering::Relaxed);
         assert_eq!(
             current.measure(start + Duration::from_secs(10)).unwrap(),
-            json!({ "fps": 30.0, "kbps": 4000.0, "height": 1080, "keyframe_requests": 2 })
+            json!({
+                "fps": 30.0,
+                "kbps": 4000.0,
+                "height": 1080,
+                "keyframe_requests": 2,
+                "target_kbps": 6000,
+                "frames_skipped": 7,
+                "packet_loss_percent": 12.5,
+                "rtt_ms": 40,
+                "queue_ms": 300,
+            })
         );
     }
 }

@@ -8,6 +8,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod bitrate;
 #[cfg(windows)]
 mod capture;
 #[cfg(any(windows, test))]

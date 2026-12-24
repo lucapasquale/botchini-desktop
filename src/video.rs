@@ -10,9 +10,13 @@ use openh264::encoder::{
     UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
-use openh264_sys2::{SEncParamExt, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SM_FIXEDSLCNUM_SLICE};
+use openh264_sys2::{
+    SBitrateInfo, SEncParamExt, ENCODER_OPTION_BITRATE, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SM_FIXEDSLCNUM_SLICE,
+    SPATIAL_LAYER_ALL,
+};
 use openh264::{OpenH264API, Timestamp};
 
+use crate::bitrate;
 use crate::image::I420;
 use crate::publisher::Msg;
 use crate::quality::bitrate_kbps;
@@ -42,6 +46,7 @@ pub fn run(
     config: VideoConfig,
     epoch: Instant,
     keyframe: Arc<AtomicBool>,
+    bitrate: Arc<bitrate::Shared>,
     stop: Arc<AtomicBool>,
     out: Sender<Msg>,
 ) -> Result<(), BoxErr> {
@@ -59,10 +64,16 @@ pub fn run(
         }
         if let Some(image) = &image {
             if encoder.is_none() {
-                encoder = Some(VideoEncoder::new(image.width, image.height, config)?);
+                let made = VideoEncoder::new(image.width, image.height, config)?;
+                bitrate.max_kbps.store(made.bitrate_kbps, Ordering::Relaxed);
+                encoder = Some(made);
                 let _ = out.send(Msg::VideoSize(image.width as u32, image.height as u32));
             }
             let encoder = encoder.as_mut().unwrap();
+            let target = bitrate.target_kbps.load(Ordering::Relaxed);
+            if target > 0 && target != encoder.bitrate_kbps {
+                encoder.set_bitrate(target);
+            }
             let units = encoder.encode(image, pts, keyframe.swap(false, Ordering::Relaxed))?;
             if on_gpu != Some(encoder.on_gpu()) {
                 on_gpu = Some(encoder.on_gpu());
@@ -102,7 +113,6 @@ struct VideoEncoder {
     backend: Backend,
     #[cfg(windows)]
     fps: u32,
-    #[cfg(windows)]
     bitrate_kbps: u32,
 }
 
@@ -114,7 +124,6 @@ impl VideoEncoder {
             backend,
             #[cfg(windows)]
             fps,
-            #[cfg(windows)]
             bitrate_kbps,
         };
         #[cfg(windows)]
@@ -128,6 +137,18 @@ impl VideoEncoder {
             }
         }
         Ok(encoder(Backend::Software(Software::new(width, height, fps, bitrate_kbps)?)))
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.bitrate_kbps = kbps;
+        let result = match &mut self.backend {
+            Backend::Software(encoder) => encoder.set_bitrate(kbps),
+            #[cfg(windows)]
+            Backend::Gpu(gpu) => gpu.set_bitrate(kbps),
+        };
+        if let Err(e) = result {
+            crate::log_warn!("could not change the bitrate to {kbps} kbps: {e}");
+        }
     }
 
     fn on_gpu(&self) -> bool {
@@ -182,6 +203,14 @@ impl Software {
         }
         encoder.force_key = true;
         Ok(encoder)
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) -> Result<(), BoxErr> {
+        let mut bitrate = SBitrateInfo { iLayer: SPATIAL_LAYER_ALL, iBitrate: kbps as i32 * 1000 };
+        match unsafe { self.encoder.raw_api().set_option(ENCODER_OPTION_BITRATE, (&raw mut bitrate).cast()) } {
+            0 => Ok(()),
+            status => Err(format!("openh264 returned {status}").into()),
+        }
     }
 
     fn split_in_slices(&mut self, slices: usize) -> Result<(), BoxErr> {
@@ -245,6 +274,33 @@ mod tests {
         assert!(first.starts_with(&[0, 0, 0, 1, 0x67]), "parameter sets come first");
         assert!(!encode(1, false).1);
         assert!(encode(2, true).1);
+    }
+
+    #[test]
+    fn follows_a_new_bitrate() {
+        let mut encoder = Software::new(640, 384, 30, 4000).unwrap();
+        let mut noise = 1u32;
+        let mut kbps = |encoder: &mut Software, start: u64| {
+            let bytes: usize = (start..start + 60)
+                .map(|i| {
+                    let mut image = I420::black(640, 384);
+                    for px in image.data.iter_mut() {
+                        noise ^= noise << 13;
+                        noise ^= noise >> 17;
+                        noise ^= noise << 5;
+                        *px = 100 + (noise % 24) as u8;
+                    }
+                    let units = encoder.encode(&image, Duration::from_millis(i * 33), false).unwrap();
+                    units.iter().map(|unit| unit.data.len()).sum::<usize>()
+                })
+                .sum();
+            bytes * 8 / 2000
+        };
+        let before = kbps(&mut encoder, 0);
+        encoder.set_bitrate(1000).unwrap();
+        kbps(&mut encoder, 60);
+        let after = kbps(&mut encoder, 120);
+        assert!(after * 2 < before, "{before} then {after} kbps");
     }
 
     #[test]

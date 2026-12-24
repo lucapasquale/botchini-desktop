@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use crate::audio::AudioEncoder;
+use crate::bitrate;
 use crate::pattern::{self, Pattern};
 use crate::publisher::{Msg, Publisher, Stats};
 use crate::video::{self, VideoConfig, VideoSource};
@@ -55,6 +56,7 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     let (tx, rx) = mpsc::channel();
     let epoch = Instant::now();
     let keyframe = Arc::new(AtomicBool::new(true));
+    let bitrate = Arc::new(bitrate::Shared::default());
     // Separate from `session.stop`, since the threads also have to end when publishing fails
     let done = Arc::new(AtomicBool::new(false));
 
@@ -71,9 +73,9 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     };
 
     let video = {
-        let (keyframe, done, tx) = (keyframe.clone(), done.clone(), tx.clone());
+        let (keyframe, bitrate, done, tx) = (keyframe.clone(), bitrate.clone(), done.clone(), tx.clone());
         std::thread::spawn(move || {
-            if let Err(e) = video::run(video_source, config.video, epoch, keyframe, done, tx.clone()) {
+            if let Err(e) = video::run(video_source, config.video, epoch, keyframe, bitrate, done, tx.clone()) {
                 let _ = tx.send(Msg::Failed(format!("video encoder: {e}")));
             }
         })
@@ -99,7 +101,7 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
 
     telemetry::start_session(session.clone());
     let publisher =
-        Publisher { whip_url: config.whip_url, stream_key: config.stream_key, stun: config.stun, epoch, keyframe };
+        Publisher { whip_url: config.whip_url, stream_key: config.stream_key, stun: config.stun, epoch, keyframe, bitrate };
     let deadline = config.duration.map(|d| epoch + d);
     let result = publisher.run(rx, tx, &session.stats, &session.stop, deadline);
 

@@ -78,7 +78,8 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `tray.rs` | Tray icon and menu, single instance, start with Windows |
 | `update.rs` | Self-update |
 | `session.rs` | Starts and stops the threads of one stream |
-| `quality.rs` | Resolution, frame rate and bitrate |
+| `quality.rs` | Resolution, frame rate and highest bitrate |
+| `bitrate.rs` | Lowers the bitrate when the upload can't keep up, and raises it back |
 | `league.rs` | Follows League from the client to the game and back |
 | `capture.rs`, `loopback.rs` | Window list, window video, app audio |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
@@ -113,6 +114,6 @@ Each pull request builds the `.exe` too: download it from the workflow run to te
 ## Telemetry
 
 Logs always go to `botchini-desktop.log` next to the app. Once logged in, the app also sends
-its logs, and its fps, bitrate, resolution and keyframe requests while streaming, to the
-Botchini server every 15 seconds. The server adds your Discord name and server to them. Pass
+its logs, and its fps, bitrate, resolution, keyframe requests, skipped frames, packet loss and
+delays while streaming, to the Botchini server every 15 seconds. The server adds your Discord name and server to them. Pass
 `--telemetry-url off`, or set `BOTCHINI_TELEMETRY_URL=off`, to disable it.
