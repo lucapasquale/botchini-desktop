@@ -19,6 +19,7 @@ use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
+use crate::bitrate::{self, Controller, Sample};
 use crate::whip;
 use crate::BoxErr;
 
@@ -96,6 +97,7 @@ pub struct Publisher {
     pub epoch: Instant,
     /// Flipped to make the encoder start over from a keyframe.
     pub keyframe: Arc<AtomicBool>,
+    pub bitrate: Arc<bitrate::Shared>,
 }
 
 /// Live counters of a running session.
@@ -109,6 +111,11 @@ pub struct Stats {
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub on_gpu: AtomicBool,
+    pub target_kbps: AtomicU32,
+    pub frames_skipped: AtomicU64,
+    pub rtt_ms: AtomicU32,
+    pub max_loss_permille: AtomicU32,
+    pub max_queued_ms: AtomicU32,
 }
 
 impl Publisher {
@@ -208,6 +215,7 @@ impl Publisher {
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
+            .set_stats_interval(Some(bitrate::TICK))
             .build(Instant::now());
 
         // The address we declare to str0m as the local destination of
@@ -326,6 +334,9 @@ impl Publisher {
         let mut gate = Gate::default();
         let mut unreported = 0;
         let mut reported_at: Option<Instant> = None;
+        let mut controller: Option<Controller> = None;
+        let mut sample = Sample::default();
+        let mut sampled = (Instant::now(), stats.video_bytes.load(Ordering::Relaxed));
         let mut lost_at = Some((Instant::now(), CONNECT_TIMEOUT));
 
         loop {
@@ -362,6 +373,13 @@ impl Publisher {
                         self.keyframe.store(true, Ordering::Relaxed);
                         stats.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                     }
+                    Output::Event(Event::PeerStats(peer)) => {
+                        sample.loss = peer.egress_loss_fraction.unwrap_or(0.0);
+                        stats.max_loss_permille.fetch_max((sample.loss * 1000.0) as u32, Ordering::Relaxed);
+                        if let Some(rtt) = peer.rtt {
+                            stats.rtt_ms.store(rtt.as_millis() as u32, Ordering::Relaxed);
+                        }
+                    }
                     Output::Event(_) => {}
                 }
             };
@@ -379,6 +397,30 @@ impl Publisher {
                 } else {
                     "could not connect to the server (UDP blocked?)".into()
                 }));
+            }
+
+            let max = self.bitrate.max_kbps.load(Ordering::Relaxed);
+            if gate.open && max > 0 && now - sampled.0 >= bitrate::TICK {
+                let bytes = stats.video_bytes.load(Ordering::Relaxed);
+                sample.sent_kbps = ((bytes - sampled.1) as f64 * 8.0 / 1000.0 / (now - sampled.0).as_secs_f64()) as u32;
+                sampled = (now, bytes);
+                let controller = controller.get_or_insert_with(|| {
+                    let last = self.bitrate.target_kbps.load(Ordering::Relaxed);
+                    Controller::new(max, if last > 0 { last } else { max }, now)
+                });
+                if let Some(kbps) = controller.update(now, sample) {
+                    crate::log_info!(
+                        "bitrate now {kbps} kbps of {max} (sent {} kbps, {:.1}% lost, queued {} ms, rtt {} ms)",
+                        sample.sent_kbps,
+                        sample.loss * 100.0,
+                        sample.queued.as_millis(),
+                        stats.rtt_ms.load(Ordering::Relaxed),
+                    );
+                    self.bitrate.target_kbps.store(kbps, Ordering::Relaxed);
+                }
+                let target = self.bitrate.target_kbps.load(Ordering::Relaxed);
+                stats.target_kbps.store(if target > 0 { target } else { max }, Ordering::Relaxed);
+                sample.queued = Duration::ZERO;
             }
 
             let wait = timeout.saturating_duration_since(now).min(Duration::from_millis(100));
@@ -407,7 +449,10 @@ impl Publisher {
                 }
                 Ok(Msg::Video { data, pts, key, queued }) => {
                     if stats.connected.load(Ordering::Relaxed) {
-                        match gate.check(key, queued.elapsed()) {
+                        let waited = queued.elapsed();
+                        sample.queued = sample.queued.max(waited);
+                        stats.max_queued_ms.fetch_max(waited.as_millis() as u32, Ordering::Relaxed);
+                        match gate.check(key, waited) {
                             Verdict::Skip { ask_keyframe } => {
                                 if ask_keyframe {
                                     self.keyframe.store(true, Ordering::Relaxed);
@@ -415,6 +460,7 @@ impl Publisher {
                             }
                             Verdict::Send { skipped } => {
                                 unreported += skipped;
+                                stats.frames_skipped.fetch_add(skipped as u64, Ordering::Relaxed);
                                 if unreported > 0 && reported_at.is_none_or(|at| at.elapsed() > REPORT_EVERY) {
                                     crate::log_warn!("the upload is too slow, skipped {unreported} frames");
                                     unreported = 0;

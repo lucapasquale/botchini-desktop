@@ -126,6 +126,12 @@ impl MfEncoder {
         Err("it made no pictures".into())
     }
 
+    pub fn set_bitrate(&mut self, kbps: u32) -> Result<(), BoxErr> {
+        let codec = self.codec.as_ref().ok_or("the GPU encoder has no settings")?;
+        unsafe { codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps * 1000)) }?;
+        Ok(())
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -355,6 +361,37 @@ fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs a GPU encoder"]
+    fn follows_a_new_bitrate() {
+        let (width, height) = (1920, 1080);
+        let mut encoder = MfEncoder::new(width, height, 60, 8000).unwrap();
+        let mut noise = 1u32;
+        let mut frame = 0;
+        let mut kbps = |encoder: &mut MfEncoder| {
+            let mut bytes = 0;
+            for _ in 0..120 {
+                let mut image = I420::black(width, height);
+                for px in image.data.iter_mut() {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    *px = 100 + (noise % 24) as u8;
+                }
+                let units = encoder.encode(&image, encoder.frame * frame, false).unwrap();
+                bytes += units.iter().map(|unit| unit.data.len()).sum::<usize>();
+                frame += 1;
+            }
+            bytes * 8 / 2000
+        };
+        let before = kbps(&mut encoder);
+        encoder.set_bitrate(2000).unwrap();
+        kbps(&mut encoder);
+        let after = kbps(&mut encoder);
+        println!("{}: {before} then {after} kbps", encoder.name());
+        assert!(after * 2 < before);
+    }
 
     #[test]
     #[ignore = "needs a GPU encoder"]
