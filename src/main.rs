@@ -30,6 +30,8 @@ mod pattern;
 mod picker;
 mod publisher;
 mod quality;
+#[cfg(windows)]
+mod screen;
 mod session;
 mod telemetry;
 #[cfg(windows)]
@@ -91,6 +93,11 @@ struct Args {
     #[arg(long)]
     fps: Option<u32>,
 
+    /// Windows only: capture the screen under the window, which has no yellow border on Windows 10.
+    /// Notifications and overlays on top of the window show in the stream.
+    #[arg(long)]
+    hide_border: bool,
+
     /// Video bitrate target in kbps (CBR). Defaults to one that suits the resolution and fps.
     #[arg(long)]
     bitrate_kbps: Option<u32>,
@@ -151,6 +158,7 @@ impl Args {
         Quality {
             resolution: self.resolution.unwrap_or(default.resolution),
             fps: self.fps.unwrap_or(default.fps).clamp(1, MAX_FPS),
+            hide_border: self.hide_border || default.hide_border,
         }
     }
 }
@@ -240,6 +248,8 @@ fn config(args: &Args, stream_key: String, quality: Quality) -> Config {
         },
         #[cfg(windows)]
         resolution: quality.resolution,
+        #[cfg(windows)]
+        hide_border: quality.hide_border,
         duration: (args.duration_secs > 0).then(|| Duration::from_secs(args.duration_secs)),
     }
 }
@@ -266,7 +276,8 @@ fn beside_exe(name: &str) -> Option<PathBuf> {
 #[cfg(windows)]
 fn load_quality() -> Quality {
     let settings = beside_exe(SETTINGS).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
-    Quality::from_json(&serde_json::from_str(&settings).unwrap_or_default())
+    let saved = Quality::from_json(&serde_json::from_str(&settings).unwrap_or_default());
+    Quality { hide_border: saved.hide_border && !capture::can_hide_border(), ..saved }
 }
 
 #[cfg(windows)]
@@ -331,11 +342,12 @@ mod tests {
 
     #[test]
     fn options_win_over_saved_quality() {
-        let saved = Quality { resolution: Resolution::P720, fps: 15 };
+        let saved = Quality { resolution: Resolution::P720, fps: 15, hide_border: false };
         let quality = |args: &[&str]| Args::parse_from([&["app"], args].concat()).quality(saved);
         assert_eq!(quality(&[]), saved);
-        assert_eq!(quality(&["--resolution", "source"]), Quality { resolution: Resolution::Source, fps: 15 });
-        assert_eq!(quality(&["--fps", "500"]), Quality { resolution: Resolution::P720, fps: 60 });
+        assert_eq!(quality(&["--resolution", "source"]), Quality { resolution: Resolution::Source, ..saved });
+        assert_eq!(quality(&["--fps", "500"]), Quality { fps: 60, ..saved });
+        assert_eq!(quality(&["--hide-border"]), Quality { hide_border: true, ..saved });
     }
 
     #[test]

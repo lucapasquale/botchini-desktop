@@ -38,11 +38,12 @@ impl Resolution {
 pub struct Quality {
     pub resolution: Resolution,
     pub fps: u32,
+    pub hide_border: bool,
 }
 
 impl Default for Quality {
     fn default() -> Self {
-        Self { resolution: Resolution::P1080, fps: 60 }
+        Self { resolution: Resolution::P1080, fps: 60, hide_border: false }
     }
 }
 
@@ -58,12 +59,13 @@ impl Quality {
                 .as_u64()
                 .filter(|fps| (1..=MAX_FPS as u64).contains(fps))
                 .map_or(default.fps, |fps| fps as u32),
+            hide_border: settings["hide_border"].as_bool().unwrap_or(default.hide_border),
         }
     }
 
     pub fn to_json(self) -> Value {
         let resolution = self.resolution.to_possible_value().map(|value| value.get_name().to_owned());
-        json!({ "resolution": resolution, "fps": self.fps })
+        json!({ "resolution": resolution, "fps": self.fps, "hide_border": self.hide_border })
     }
 }
 
@@ -83,15 +85,17 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        for resolution in [Resolution::P720, Resolution::P1080, Resolution::Source] {
-            let quality = Quality { resolution, fps: 15 };
+        for (resolution, hide_border) in
+            [(Resolution::P720, true), (Resolution::P1080, false), (Resolution::Source, true)]
+        {
+            let quality = Quality { resolution, fps: 15, hide_border };
             assert_eq!(Quality::from_json(&quality.to_json()), quality);
         }
     }
 
     #[test]
     fn unusable_settings_fall_back_to_1080p60() {
-        let default = Quality { resolution: Resolution::P1080, fps: 60 };
+        let default = Quality { resolution: Resolution::P1080, fps: 60, hide_border: false };
         for settings in [Value::Null, json!({ "resolution": "8k", "fps": 0 }), json!({ "resolution": 1, "fps": "30" })] {
             assert_eq!(Quality::from_json(&settings), default);
         }
