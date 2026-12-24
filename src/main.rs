@@ -114,8 +114,11 @@ struct Args {
     #[arg(long, env = "BOTCHINI_PROM_ENDPOINT", hide = true)]
     prom_endpoint: Option<String>,
 
-    /// Windows only: try the Media Foundation encoder before openh264 (experimental).
+    /// Windows only: encode the video on the CPU, even with a GPU that can.
     #[arg(long)]
+    cpu: bool,
+
+    #[arg(long, hide = true)]
     media_foundation: bool,
 
     /// Windows only: where the app looks for its latest release when it opens, or `off`.
@@ -229,7 +232,8 @@ fn config(args: &Args, stream_key: String, quality: Quality) -> Config {
         video: VideoConfig {
             fps: quality.fps,
             bitrate_kbps: args.bitrate_kbps.map(|kbps| kbps.clamp(100, 50_000)),
-            media_foundation: args.media_foundation,
+            #[cfg(windows)]
+            gpu: !args.cpu,
         },
         #[cfg(windows)]
         resolution: quality.resolution,

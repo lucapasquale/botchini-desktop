@@ -52,7 +52,9 @@ resolution.
 - Windows 10 2004 or newer. The yellow capture border can only be hidden on Windows 11.
 - Exclusive fullscreen games can't be captured, use borderless. A minimized window
   freezes on its last picture.
-- The video is encoded on the CPU, so a slow one may not reach 60 fps. Source is up to 4K.
+- The video is encoded on the GPU (NVIDIA, AMD or Intel), or on the CPU when that fails, which
+  may not reach 60 fps. The window says which one is in use, and `--cpu` skips the GPU.
+  Source is up to 4K.
   The resolution is set when the stream starts, and resizing the window letterboxes it.
 - File Explorer windows are shared without sound: apps opened from the desktop belong
   to Explorer's process tree, so its audio would include Discord.
@@ -60,7 +62,7 @@ resolution.
 ## How it works
 
 ```
-window ─ Windows.Graphics.Capture ─▶ BGRA ─▶ I420 ─ openh264 ─▶ H.264 ─┐
+window ─ Windows.Graphics.Capture ─▶ BGRA ─▶ I420 ─   GPU    ─▶ H.264 ─┐
 app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ────────┤
                                                                        ▼
                                             str0m ── WHIP + SRTP ──▶ Botchini room
@@ -83,7 +85,7 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `publisher.rs`, `whip.rs` | WebRTC connection and WHIP requests |
 | `logger.rs`, `telemetry.rs` | Log file, logs and metrics sent to the server |
 | `pattern.rs` | Test source |
-| `mf.rs` | Media Foundation encoder, experimental (`--media-foundation`) |
+| `mf.rs` | GPU encoding, through Media Foundation |
 
 There is no fallback to the system's audio mix: if the app's audio can't be captured the
 stream goes on without sound, and the window says so.
@@ -107,10 +109,6 @@ Changes to only `.md` files or `.github/` don't release. To release by hand, run
 **Release** workflow on `main`.
 
 Each pull request builds the `.exe` too: download it from the workflow run to test it.
-
-## Not done yet
-
-- Hardware encoding (NVENC, QuickSync, AMF)
 
 ## Telemetry
 

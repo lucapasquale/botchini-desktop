@@ -92,6 +92,7 @@ struct Running {
     thread: std::thread::JoinHandle<Result<&'static str, String>>,
     title: String,
     live_since: Option<Instant>,
+    counted: Option<(Instant, u64)>,
 }
 
 thread_local! {
@@ -647,7 +648,7 @@ impl Ui {
             })
         };
         self.tray.set_live(Some(title.clone()));
-        self.running = Some(Running { session, thread, title, live_since: None });
+        self.running = Some(Running { session, thread, title, live_since: None, counted: None });
         self.set_streaming(true);
         self.set_status("Connecting…");
     }
@@ -739,6 +740,7 @@ impl Ui {
             return;
         }
         if !stats.connected.load(Ordering::Relaxed) {
+            running.counted = None;
             if running.live_since.is_some() {
                 self.set_status("Connection lost, reconnecting...");
             }
@@ -750,12 +752,17 @@ impl Ui {
             Some(Ok(())) => "With the app's audio".to_string(),
             Some(Err(e)) => format!("NO AUDIO: {e}"),
         };
+        let frames = stats.video_frames.load(Ordering::Relaxed);
+        let fps = running.counted.replace((Instant::now(), frames)).map_or(String::new(), |(at, before)| {
+            format!(" at {:.0} fps", (frames - before) as f64 / at.elapsed().as_secs_f64())
+        });
         let text = format!(
-            "LIVE {:02}:{:02}, {}x{}: {}\r\n{audio}",
+            "LIVE {:02}:{:02}, {}x{}{fps} on the {}: {}\r\n{audio}",
             live / 60,
             live % 60,
             stats.width.load(Ordering::Relaxed),
             stats.height.load(Ordering::Relaxed),
+            if stats.on_gpu.load(Ordering::Relaxed) { "GPU" } else { "CPU" },
             running.session.title.lock().unwrap().as_ref().unwrap_or(&running.title),
         );
         self.set_status(&text);

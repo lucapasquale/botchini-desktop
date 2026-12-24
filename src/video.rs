@@ -10,6 +10,7 @@ use openh264::encoder::{
     UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
+use openh264_sys2::{SEncParamExt, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SM_FIXEDSLCNUM_SLICE};
 use openh264::{OpenH264API, Timestamp};
 
 use crate::image::I420;
@@ -18,7 +19,7 @@ use crate::quality::bitrate_kbps;
 use crate::BoxErr;
 
 /// Seconds between unprompted keyframes. The server asks for one whenever a viewer needs it.
-const KEYFRAME_SECS: u32 = 4;
+pub const KEYFRAME_SECS: u32 = 4;
 
 pub trait VideoSource: Send {
     /// Puts the newest picture in `image`, and leaves it alone when nothing changed, so
@@ -30,8 +31,8 @@ pub trait VideoSource: Send {
 pub struct VideoConfig {
     pub fps: u32,
     pub bitrate_kbps: Option<u32>,
-    /// Try the experimental Media Foundation encoder first (Windows).
-    pub media_foundation: bool,
+    #[cfg(windows)]
+    pub gpu: bool,
 }
 
 /// Encodes until the source ends or `stop` flips. Every access unit has to reach the
@@ -47,6 +48,7 @@ pub fn run(
     let interval = Duration::from_secs(1) / config.fps.max(1);
     let mut image = None;
     let mut encoder: Option<VideoEncoder> = None;
+    let mut on_gpu = None;
     let mut next = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
@@ -60,12 +62,13 @@ pub fn run(
                 encoder = Some(VideoEncoder::new(image.width, image.height, config)?);
                 let _ = out.send(Msg::VideoSize(image.width as u32, image.height as u32));
             }
-            let force = keyframe.swap(false, Ordering::Relaxed);
-            let units = encoder.as_mut().unwrap().encode(image, pts, force)?;
-            if force && !units.iter().any(|(_, key)| *key) {
-                keyframe.store(true, Ordering::Relaxed);
+            let encoder = encoder.as_mut().unwrap();
+            let units = encoder.encode(image, pts, keyframe.swap(false, Ordering::Relaxed))?;
+            if on_gpu != Some(encoder.on_gpu()) {
+                on_gpu = Some(encoder.on_gpu());
+                let _ = out.send(Msg::OnGpu(encoder.on_gpu()));
             }
-            for (data, key) in units {
+            for AccessUnit { data, key, pts } in units {
                 if out.send(Msg::Video { data, pts, key }).is_err() {
                     return Ok(());
                 }
@@ -83,51 +86,82 @@ pub fn run(
     Ok(())
 }
 
-/// Encoded access unit (Annex-B) and whether it is a keyframe.
-type AccessUnit = (Vec<u8>, bool);
+pub struct AccessUnit {
+    pub data: Vec<u8>,
+    pub key: bool,
+    pub pts: Duration,
+}
 
-enum VideoEncoder {
+enum Backend {
     Software(Software),
     #[cfg(windows)]
-    MediaFoundation(crate::mf::MfEncoder),
+    Gpu(crate::mf::MfEncoder),
+}
+
+struct VideoEncoder {
+    backend: Backend,
+    #[cfg(windows)]
+    fps: u32,
+    #[cfg(windows)]
+    bitrate_kbps: u32,
 }
 
 impl VideoEncoder {
     fn new(width: usize, height: usize, config: VideoConfig) -> Result<Self, BoxErr> {
-        let bitrate_kbps = config.bitrate_kbps.unwrap_or_else(|| bitrate_kbps(width, height, config.fps));
+        let fps = config.fps;
+        let bitrate_kbps = config.bitrate_kbps.unwrap_or_else(|| bitrate_kbps(width, height, fps));
+        let encoder = |backend| Self {
+            backend,
+            #[cfg(windows)]
+            fps,
+            #[cfg(windows)]
+            bitrate_kbps,
+        };
         #[cfg(windows)]
-        if config.media_foundation {
-            match crate::mf::MfEncoder::new(
-                width as u32,
-                height as u32,
-                config.fps,
-                bitrate_kbps * 1000,
-            ) {
-                Ok(encoder) => {
-                    crate::log_info!("video encoder: {} {width}x{height}", encoder.name());
-                    return Ok(Self::MediaFoundation(encoder));
+        if config.gpu {
+            match crate::mf::MfEncoder::new(width, height, fps, bitrate_kbps) {
+                Ok(gpu) => {
+                    crate::log_info!("video encoder: {} {width}x{height}@{fps} at {bitrate_kbps} kbps", gpu.name());
+                    return Ok(encoder(Backend::Gpu(gpu)));
                 }
-                Err(e) => crate::log_warn!("Media Foundation encoder unavailable ({e}), using openh264"),
+                Err(e) => crate::log_warn!("encoding on the CPU: {e}"),
             }
         }
-        crate::log_info!("video encoder: openh264 {width}x{height}@{} at {bitrate_kbps} kbps", config.fps);
-        Ok(Self::Software(Software::new(config.fps, bitrate_kbps)?))
+        Ok(encoder(Backend::Software(Software::new(width, height, fps, bitrate_kbps)?)))
+    }
+
+    fn on_gpu(&self) -> bool {
+        !matches!(self.backend, Backend::Software(_))
     }
 
     fn encode(&mut self, image: &I420, pts: Duration, force_key: bool) -> Result<Vec<AccessUnit>, BoxErr> {
-        match self {
-            Self::Software(encoder) => encoder.encode(image, pts, force_key),
+        #[cfg(windows)]
+        if let Backend::Gpu(gpu) = &mut self.backend {
+            match gpu.encode(image, pts, force_key) {
+                Ok(units) => return Ok(units),
+                Err(e) => crate::log_warn!("encoding on the CPU from now on: {e}"),
+            }
+            self.backend =
+                Backend::Software(Software::new(image.width, image.height, self.fps, self.bitrate_kbps)?);
+        }
+        match &mut self.backend {
+            Backend::Software(encoder) => encoder.encode(image, pts, force_key),
             #[cfg(windows)]
-            Self::MediaFoundation(encoder) => encoder.encode(image, pts, force_key),
+            Backend::Gpu(_) => Ok(vec![]),
         }
     }
 }
 
-struct Software(Encoder);
+struct Software {
+    encoder: Encoder,
+    force_key: bool,
+}
 
 impl Software {
-    fn new(fps: u32, bitrate_kbps: u32) -> Result<Self, BoxErr> {
+    fn new(width: usize, height: usize, fps: u32, bitrate_kbps: u32) -> Result<Self, BoxErr> {
+        crate::log_info!("video encoder: openh264 {width}x{height}@{fps} at {bitrate_kbps} kbps");
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+        let slices = threads.min(height / 64).max(1);
         let encoder_config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_kbps * 1000))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
@@ -136,21 +170,57 @@ impl Software {
             .skip_frames(true)
             .usage_type(UsageType::CameraVideoRealTime)
             .intra_frame_period(IntraFramePeriod::from_num_frames(fps * KEYFRAME_SECS))
-            .num_threads(threads as u16)
-            .vui(VuiConfig::bt601());
-        Ok(Self(Encoder::with_api_config(OpenH264API::from_source(), encoder_config)?))
+            .num_threads(slices as u16)
+            .vui(VuiConfig::bt709());
+        let mut encoder = Self {
+            encoder: Encoder::with_api_config(OpenH264API::from_source(), encoder_config)?,
+            force_key: true,
+        };
+        encoder.encode(&I420::black(width, height), Duration::ZERO, false)?;
+        if let Err(e) = encoder.split_in_slices(slices) {
+            crate::log_warn!("encoding on one core: {e}");
+        }
+        encoder.force_key = true;
+        Ok(encoder)
+    }
+
+    fn split_in_slices(&mut self, slices: usize) -> Result<(), BoxErr> {
+        let mut params = SEncParamExt::default();
+        let status = unsafe {
+            let api = self.encoder.raw_api();
+            let params = (&raw mut params).cast();
+            match api.get_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, params) {
+                0 => {
+                    let params = &mut *params.cast::<SEncParamExt>();
+                    params.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+                    params.sSpatialLayers[0].sSliceArgument.uiSliceNum = slices as u32;
+                    params.iMultipleThreadIdc = slices as u16;
+                    api.set_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&raw mut *params).cast())
+                }
+                status => status,
+            }
+        };
+        if status != 0 {
+            return Err(format!("could not split the picture in {slices} slices: {status}").into());
+        }
+        Ok(())
     }
 
     fn encode(&mut self, image: &I420, pts: Duration, force_key: bool) -> Result<Vec<AccessUnit>, BoxErr> {
-        if force_key {
-            self.0.force_intra_frame();
+        self.force_key |= force_key;
+        if self.force_key {
+            self.encoder.force_intra_frame();
         }
         let (w, h) = (image.width, image.height);
         let yuv = YUVSlices::new(image.planes(), (w, h), (w, w / 2, w / 2));
-        let encoded = self.0.encode_at(&yuv, Timestamp::from_millis(pts.as_millis() as u64))?;
+        let encoded = self.encoder.encode_at(&yuv, Timestamp::from_millis(pts.as_millis() as u64))?;
         let key = matches!(encoded.frame_type(), FrameType::IDR);
         let data = encoded.to_vec();
-        Ok(if data.is_empty() { vec![] } else { vec![(data, key)] })
+        if data.is_empty() {
+            return Ok(vec![]);
+        }
+        self.force_key &= !key;
+        Ok(vec![AccessUnit { data, key, pts }])
     }
 }
 
@@ -159,7 +229,7 @@ mod tests {
     use super::*;
 
     fn config() -> VideoConfig {
-        VideoConfig { fps: 30, bitrate_kbps: Some(2000), media_foundation: false }
+        VideoConfig { fps: 30, bitrate_kbps: Some(2000), #[cfg(windows)] gpu: false }
     }
 
     #[test]
@@ -167,7 +237,8 @@ mod tests {
         let image = I420::black(320, 180);
         let mut encoder = VideoEncoder::new(320, 180, config()).unwrap();
         let mut encode = |i: u64, force| {
-            encoder.encode(&image, Duration::from_millis(i * 33), force).unwrap().remove(0)
+            let unit = encoder.encode(&image, Duration::from_millis(i * 33), force).unwrap().remove(0);
+            (unit.data, unit.key)
         };
         let (first, key) = encode(0, false);
         assert!(key);
@@ -177,15 +248,24 @@ mod tests {
     }
 
     #[test]
+    fn splits_the_picture_to_use_every_thread() {
+        let mut encoder = Software::new(640, 384, 30, 2000).unwrap();
+        encoder.split_in_slices(4).unwrap();
+        let data = encoder.encode(&I420::black(640, 384), Duration::ZERO, true).unwrap().remove(0).data;
+        let slices = data.windows(4).filter(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 5).count();
+        assert_eq!(slices, 4);
+    }
+
+    #[test]
     fn decodes_back_to_the_same_colors() {
         use openh264::formats::YUVSource;
         let mut image = I420::black(320, 180);
         crate::image::draw_bgra(&[0, 0, 255, 255].repeat(320 * 180), 320, 180, &mut image);
         let mut encoder = VideoEncoder::new(320, 180, config()).unwrap();
-        let (data, _) = encoder.encode(&image, Duration::ZERO, true).unwrap().remove(0);
+        let data = encoder.encode(&image, Duration::ZERO, true).unwrap().remove(0).data;
         let mut decoder = openh264::decoder::Decoder::new().unwrap();
         let decoded = decoder.decode(&data).unwrap().expect("a picture");
-        for (got, want) in [(decoded.y()[5000], 82), (decoded.u()[2000], 90), (decoded.v()[2000], 240)] {
+        for (got, want) in [(decoded.y()[5000], 63), (decoded.u()[2000], 102), (decoded.v()[2000], 240)] {
             assert!(got.abs_diff(want) < 6, "{got} != {want}");
         }
     }
