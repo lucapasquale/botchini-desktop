@@ -157,8 +157,11 @@ impl MfEncoder {
             self.pump(&mut units)?;
         }
 
-        if force_key && let Some(codec) = &self.codec {
-            unsafe { codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) }?;
+        if force_key
+            && let Some(codec) = &self.codec
+            && let Err(e) = unsafe { codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) }
+        {
+            crate::log_warn!("{} refused a keyframe request: {e}", self.name);
         }
         let sample = nv12_sample(image, time, self.frame)?;
         unsafe { self.transform.ProcessInput(self.input, &sample, 0) }.map_err(|e| format!("ProcessInput: {e}"))?;

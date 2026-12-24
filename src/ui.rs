@@ -740,6 +740,7 @@ impl Ui {
             return;
         }
         if !stats.connected.load(Ordering::Relaxed) {
+            running.counted = None;
             if running.live_since.is_some() {
                 self.set_status("Connection lost, reconnecting...");
             }
