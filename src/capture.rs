@@ -94,7 +94,9 @@ fn window_info(hwnd: HWND) -> Option<WindowInfo> {
             return None;
         }
         let pid = content_pid(hwnd);
-        Some(WindowInfo { hwnd: hwnd.0 as isize, title, process: process_name(pid), pid })
+        let path = process_path(pid);
+        let process = path.rsplit('\\').next().unwrap_or_default().to_owned();
+        Some(WindowInfo { hwnd: hwnd.0 as isize, title, process, path, pid })
     }
 }
 
@@ -140,7 +142,7 @@ fn content_pid(hwnd: HWND) -> u32 {
     children.into_iter().map(window_pid).find(|&child| child != 0 && child != pid).unwrap_or(pid)
 }
 
-fn process_name(pid: u32) -> String {
+fn process_path(pid: u32) -> String {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     unsafe {
@@ -154,8 +156,7 @@ fn process_name(pid: u32) -> String {
             return String::new();
         }
     }
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    path.rsplit('\\').next().unwrap_or_default().to_owned()
+    String::from_utf16_lossy(&buf[..len as usize])
 }
 
 /// Newest captured picture, packed BGRA.

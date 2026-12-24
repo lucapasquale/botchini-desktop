@@ -66,6 +66,11 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
         Source::Window(window) => window.pid,
         _ => 0,
     }));
+    let app = match &source {
+        Source::Pattern { .. } => None,
+        #[cfg(windows)]
+        Source::Window(window) => crate::app_name::of(window),
+    };
     let video_source: Box<dyn VideoSource> = match &source {
         &Source::Pattern { width, height } => Box::new(Pattern { width, height }),
         #[cfg(windows)]
@@ -100,8 +105,15 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     };
 
     telemetry::start_session(session.clone());
-    let publisher =
-        Publisher { whip_url: config.whip_url, stream_key: config.stream_key, stun: config.stun, epoch, keyframe, bitrate };
+    let publisher = Publisher {
+        whip_url: config.whip_url,
+        stream_key: config.stream_key,
+        app,
+        stun: config.stun,
+        epoch,
+        keyframe,
+        bitrate,
+    };
     let deadline = config.duration.map(|d| epoch + d);
     let result = publisher.run(rx, tx, &session.stats, &session.stop, deadline);
 
