@@ -1,0 +1,58 @@
+name: Mac check
+on:
+  push:
+    branches: [claude/project-thread-2ie245]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: brew install nasm
+      - run: scripts/build-macos.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac-app
+          path: dist/botchini-desktop-macos.zip
+      - run: |
+          mkdir /tmp/t && cp .github/check/whip.js /tmp/t && cd /tmp/t && npm init -y >/dev/null && npm i playwright >/dev/null && npx playwright install chromium | tail -1
+      - name: Check
+        run: |
+          set +e
+          sw_vers; cd /tmp/t
+          ditto -x -k "$GITHUB_WORKSPACE/dist/botchini-desktop-macos.zip" /Applications
+          bin="/Applications/Botchini Desktop.app/Contents/MacOS/botchini-desktop"
+          run() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          codesign -dv --requirements - "/Applications/Botchini Desktop.app"; lipo -info "$bin"
+          "$bin" --version
+          open -a TextEdit; sleep 3
+          run 20 "$bin" --list-windows
+          sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "select client,auth_value from access where service='kTCCServiceScreenCapture'"
+          python3 -c "
+          import wave,math,array
+          w=wave.open('/tmp/t/g.wav','w');w.setparams((2,2,48000,0,'NONE',''));w.writeframes(array.array('h',[int(8000*math.sin(i//2*440*6.28318/48000)) for i in range(48000*2*60)]).tobytes())"
+          (afplay g.wav &)
+          for args in "--screen" "--window TextEdit"; do
+            (node whip.js 22 > whip.log 2>&1 &) ; sleep 5
+            run 25 "$bin" $args --whip-url http://127.0.0.1:4999/api/whip --stream-key k --telemetry-url off --duration-secs 10
+            sleep 9; grep -E "OFFER|state" whip.log | cut -c1-300 | tail -4; mv recv.png "recv-${args// /}.png"
+          done
+          mkdir -p "$HOME/Library/Application Support/Botchini Desktop"
+          open "/Applications/Botchini Desktop.app"; sleep 8; screencapture -x login.png; pkill -f botchini-desktop; sleep 1
+          printf k > "$HOME/Library/Application Support/Botchini Desktop/stream-key.txt"
+          open "/Applications/Botchini Desktop.app" --args --update-url off --telemetry-url off; sleep 12; screencapture -x main.png
+          cat "$HOME/Library/Application Support/Botchini Desktop/"*.log
+          ls ~/Library/Logs/DiagnosticReports; cat ~/Library/Logs/DiagnosticReports/botchini* 2>/dev/null | head -100
+          true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mac-pictures
+          path: /tmp/t/*.png
