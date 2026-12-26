@@ -1,6 +1,6 @@
 # botchini-desktop
 
-Native Windows app that shares **one window**, with only that app's audio, to your
+Native Windows app that shares **one window**, with only that app's audio, or a **whole screen** to your
 server's screens page on Botchini. No browser tab, no OBS, no installer: a single
 portable `.exe`.
 
@@ -8,7 +8,7 @@ portable `.exe`.
 
 1. Open `botchini-desktop.exe`, press **Log in with Discord** and pick your server in the
    browser. To switch servers, right-click the tray icon, **Log out**, and log in again.
-2. Pick a window from the previews, a resolution (720p, 1080p or source) and a frame rate
+2. Pick a window or a screen from the previews, a resolution (720p, 1080p or source) and a frame rate
    (15, 30 or 60 fps), and press **Start streaming**. It starts at 1080p and 60 fps, and
    remembers your choice in `settings.json` next to the app.
 3. The stream ends when you press **Stop streaming**, quit the app, or close the
@@ -42,6 +42,12 @@ It also works from a terminal, where every option is listed by `--help`:
 .\botchini-desktop.exe --tray   # start without opening the window
 .\botchini-desktop.exe --pattern --duration-secs 30   # test picture and beep
 ```
+
+## Whole screen
+
+The **Screens** tab shares a monitor, with the sound of every app except the Discord app, so
+people in the call don't hear themselves. Discord in a browser isn't left out, and with two
+Discord apps open there is no sound. The app's own window stays out of the picture.
 
 ## League of Legends
 
@@ -86,9 +92,10 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | `session.rs` | Starts and stops the threads of one stream |
 | `quality.rs` | Resolution, frame rate and highest bitrate |
 | `bitrate.rs` | Lowers the bitrate when the upload can't keep up, and raises it back |
+| `discord.rs` | Finds the Discord app, to leave its sound out of a shared screen |
 | `league.rs` | Follows League from the client to the game and back |
-| `capture.rs`, `loopback.rs` | Window list, window video, app audio |
-| `screen.rs` | Screen capture without the yellow border, for Windows 10 |
+| `capture.rs`, `loopback.rs` | Window list, window and screen video, app audio |
+| `screen.rs` | Screen list and previews, and capture without the yellow border for Windows 10 |
 | `image.rs`, `video.rs`, `audio.rs` | Conversion, H.264 and Opus encoding |
 | `publisher.rs`, `whip.rs` | WebRTC connection and WHIP requests |
 | `logger.rs`, `telemetry.rs` | Log file, logs and metrics sent to the server |

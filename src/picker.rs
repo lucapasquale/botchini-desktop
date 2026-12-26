@@ -10,7 +10,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::window_icon;
-use crate::window::WindowInfo;
+use crate::screen::Snapshot;
+use crate::window::Target;
 use crate::grid::Grid;
 use crate::theme::{self, px};
 use crate::BoxErr;
@@ -19,9 +20,14 @@ pub const CLASS: PCWSTR = w!("BotchiniPicker");
 const DIMMED: u8 = 90;
 
 struct Item {
-    info: WindowInfo,
+    target: Target,
     icon: Option<HICON>,
-    thumbnail: Option<Thumbnail>,
+    preview: Option<Preview>,
+}
+
+enum Preview {
+    Live(Thumbnail),
+    Still(Snapshot),
 }
 
 struct Thumbnail {
@@ -41,6 +47,29 @@ impl Thumbnail {
 impl Drop for Thumbnail {
     fn drop(&mut self) {
         let _ = unsafe { DwmUnregisterThumbnail(self.id) };
+    }
+}
+
+struct HiddenFromCaptures {
+    window: HWND,
+    before: u32,
+}
+
+impl HiddenFromCaptures {
+    fn new(window: HWND) -> Self {
+        let mut before = WDA_NONE.0;
+        unsafe {
+            let _ = GetWindowDisplayAffinity(window, &mut before);
+            let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
+            let _ = DwmFlush();
+        }
+        Self { window, before }
+    }
+}
+
+impl Drop for HiddenFromCaptures {
+    fn drop(&mut self) {
+        let _ = unsafe { SetWindowDisplayAffinity(self.window, WINDOW_DISPLAY_AFFINITY(self.before)) };
     }
 }
 
@@ -74,38 +103,54 @@ pub fn register() -> Result<(), BoxErr> {
     Ok(())
 }
 
-pub fn selected() -> Option<WindowInfo> {
-    PICKER.with_borrow(|picker| Some(picker.items.get(picker.selected?)?.info.clone()))
+pub fn selected() -> Option<Target> {
+    PICKER.with_borrow(|picker| Some(picker.items.get(picker.selected?)?.target.clone()))
 }
 
-pub fn set_windows(windows: Vec<WindowInfo>) {
+pub fn set_targets(targets: Vec<Target>) {
     PICKER.with_borrow_mut(|picker| {
-        let selected = picker.selected.and_then(|i| picker.items.get(i)).map(|item| item.info.hwnd);
-        picker.items =
-            windows.into_iter().map(|info| Item { icon: window_icon(&info), info, thumbnail: None }).collect();
-        picker.selected = picker.items.iter().position(|item| Some(item.info.hwnd) == selected);
+        let selected = picker.selected.and_then(|i| picker.items.get(i)).map(|item| item.target.id());
+        picker.items = targets
+            .into_iter()
+            .map(|target| {
+                let icon = match &target {
+                    Target::Window(window) => window_icon(window),
+                    Target::Screen(_) => None,
+                };
+                Item { target, icon, preview: None }
+            })
+            .collect();
+        picker.selected = picker.items.iter().position(|item| Some(item.target.id()) == selected);
         picker.hovered = None;
         picker.grid.set_count(picker.items.len());
         picker.changed();
     });
 }
 
-pub fn show_thumbnails() {
+pub fn show_previews() {
     PICKER.with_borrow_mut(|picker| {
-        picker.show_thumbnails();
+        picker.show_previews();
         picker.changed();
     });
 }
 
-pub fn hide_thumbnails() {
-    PICKER.with_borrow_mut(|picker| picker.items.iter_mut().for_each(|item| item.thumbnail = None));
+pub fn hide_previews() {
+    PICKER.with_borrow_mut(|picker| picker.items.iter_mut().for_each(|item| item.preview = None));
 }
 
 impl Picker {
-    fn show_thumbnails(&mut self) {
+    fn show_previews(&mut self) {
         let Ok(parent) = (unsafe { GetParent(self.window) }) else { return };
+        let area = self.grid.preview(0);
+        let mut hidden = None;
         for item in &mut self.items {
-            item.thumbnail = Thumbnail::new(parent, HWND(item.info.hwnd as *mut _));
+            item.preview = match &item.target {
+                Target::Window(window) => Thumbnail::new(parent, HWND(window.hwnd as *mut _)).map(Preview::Live),
+                Target::Screen(screen) => {
+                    hidden.get_or_insert_with(|| HiddenFromCaptures::new(parent));
+                    Snapshot::take(screen, area.right - area.left, area.bottom - area.top).map(Preview::Still)
+                }
+            };
         }
     }
 
@@ -114,11 +159,11 @@ impl Picker {
         let mut origin = [POINT::default()];
         unsafe { MapWindowPoints(Some(self.window), Some(parent), &mut origin) };
         for (index, item) in self.items.iter().enumerate() {
-            let Some(thumbnail) = &item.thumbnail else { continue };
+            let Some(Preview::Live(thumbnail)) = &item.preview else { continue };
             let placed = self.grid.place(index, thumbnail.size.cx, thumbnail.size.cy);
             let mut properties = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                opacity: if self.enabled || self.selected == Some(index) { 255 } else { DIMMED },
+                opacity: self.opacity(index),
                 fVisible: placed.is_some().into(),
                 ..Default::default()
             };
@@ -133,6 +178,10 @@ impl Picker {
             let _ = unsafe { DwmUpdateThumbnailProperties(thumbnail.id, &properties) };
         }
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+    }
+
+    fn opacity(&self, index: usize) -> u8 {
+        if self.enabled || self.selected == Some(index) { 255 } else { DIMMED }
     }
 
     fn select(&mut self, index: usize) {
@@ -193,7 +242,7 @@ impl Picker {
         theme::fill_rect(dc, &area, theme::BACKGROUND);
         let (text, strong) = theme::with(|theme| (theme.text, theme.strong));
         if self.items.is_empty() {
-            theme::draw_text(dc, "No windows to share", &area, text, theme::MUTED, DT_CENTER);
+            theme::draw_text(dc, "Nothing to share", &area, text, theme::MUTED, DT_CENTER);
         }
         for (index, item) in self.items.iter().enumerate() {
             let tile = self.grid.tile(index);
@@ -206,13 +255,18 @@ impl Picker {
             theme::round_rect(dc, &tile, px(8), fill, selected.then_some(theme::RING));
             let preview = self.grid.preview(index);
             theme::fill_rect(dc, &preview, theme::THUMBNAIL);
+            if let Some(Preview::Still(snapshot)) = &item.preview
+                && let Some((to, from)) = self.grid.place(index, snapshot.width, snapshot.height)
+            {
+                snapshot.draw(dc, &to, &from, self.opacity(index));
+            }
 
             let mut label = self.grid.label(index);
             if let Some(icon) = item.icon {
                 let draw = |x: i32, y: i32, size: i32| unsafe {
                     let _ = DrawIconEx(dc, x, y, icon, size, size, 0, None, DI_NORMAL);
                 };
-                if item.thumbnail.is_none() {
+                if item.preview.is_none() {
                     let size = px(48);
                     draw((preview.left + preview.right - size) / 2, (preview.top + preview.bottom - size) / 2, size);
                 }
@@ -221,7 +275,7 @@ impl Picker {
                 label.left += size + px(6);
             }
             let color = if self.enabled || selected { theme::TEXT } else { theme::DISABLED };
-            theme::draw_text(dc, &item.info.title, &label, strong, color, DT_LEFT);
+            theme::draw_text(dc, &item.target.label(), &label, strong, color, DT_LEFT);
         }
         if let Some(bar) = self.grid.scrollbar() {
             theme::round_rect(dc, &bar, (bar.right - bar.left) / 2, theme::CARD_HOVER, None);

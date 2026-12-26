@@ -1,4 +1,4 @@
-//! The app's window (plain Win32 controls): Discord login, then window picker and a start button.
+//! The app's window (plain Win32 controls): Discord login, then window and screen picker and a start button.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -20,9 +20,11 @@ use crate::login::{self, Login};
 use crate::quality::{Quality, Resolution, FRAME_RATES};
 use crate::session::{self, Config, Session, Source};
 use crate::theme::{self, px, Kind};
+use crate::screen::list_screens;
 use crate::tray::{self, Instance, MenuIds, MenuState, Tray};
 use crate::update::{self, Update};
 use crate::whip::KEY_REFUSED;
+use crate::window::Target;
 use crate::{picker, BoxErr};
 
 const ID_START: usize = IDOK.0 as usize;
@@ -31,6 +33,8 @@ const ID_REFRESH: usize = 3;
 const ID_LOGIN: usize = 4;
 const ID_RESOLUTION: usize = 20;
 const ID_FPS: usize = 30;
+const ID_TAB: usize = 40;
+const TABS: [(Tab, PCWSTR); 2] = [(Tab::Applications, w!("Applications")), (Tab::Screens, w!("Screens"))];
 const RESOLUTIONS: [(Resolution, PCWSTR); 3] =
     [(Resolution::P720, w!("720p")), (Resolution::P1080, w!("1080p")), (Resolution::Source, w!("Source"))];
 const FPS_LABELS: [PCWSTR; 3] = [w!("15 fps"), w!("30 fps"), w!("60 fps")];
@@ -44,8 +48,13 @@ const WM_LOGIN_ENDED: u32 = WM_APP + 3;
 const WM_UPDATE_CHECKED: u32 = WM_APP + 2;
 const WM_USER_NAME: u32 = WM_APP + 4;
 const NAME_RETRY: Duration = Duration::from_secs(30);
-const PICK_A_WINDOW: &str = "Pick a window and start streaming.";
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Applications,
+    Screens,
+}
 
 struct Ui {
     window: HWND,
@@ -57,6 +66,7 @@ struct Ui {
     status: HWND,
     user: HWND,
     choices: Vec<HWND>,
+    tab: Tab,
     main_view: Vec<HWND>,
     quality: Quality,
     key: Option<String>,
@@ -91,6 +101,7 @@ struct Running {
     session: Arc<Session>,
     thread: std::thread::JoinHandle<Result<&'static str, String>>,
     title: String,
+    whole_screen: bool,
     live_since: Option<Instant>,
     counted: Option<(Instant, u64)>,
 }
@@ -132,7 +143,7 @@ pub fn run(
 
         picker::register()?;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(570) };
+        let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px(520), bottom: px(608) };
         AdjustWindowRectEx(&mut rect, style, false, WS_EX_TOOLWINDOW)?;
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -164,20 +175,30 @@ pub fn run(
         let tab = WS_TABSTOP.0;
         let (button, label) = (w!("BUTTON"), w!("STATIC"));
 
-        let login = control(button, w!("Log in with Discord"), tab, (150, 243, 220, 44), ID_LOGIN, strong)?;
-        let login_status = control(label, w!(""), SS_NOPREFIX_STYLE | SS_CENTER_STYLE, (40, 303, 440, 60), 0, text)?;
+        let login = control(button, w!("Log in with Discord"), tab, (150, 262, 220, 44), ID_LOGIN, strong)?;
+        let login_status = control(label, w!(""), SS_NOPREFIX_STYLE | SS_CENTER_STYLE, (40, 322, 440, 60), 0, text)?;
 
         let logo = control(label, w!(""), SS_ICON_STYLE | SS_REALSIZECONTROL_STYLE, (16, 14, 28, 28), 0, text)?;
         SendMessageW(logo, STM_SETICON, Some(WPARAM(tray::logo(px(28))?.0 as usize)), None);
         let brand = control(label, w!("BOTCHINI"), SS_CENTERIMAGE_STYLE, (54, 14, 200, 28), 0, title)?;
         let refresh = control(button, w!("Refresh"), tab, (414, 13, 90, 30), ID_REFRESH, strong)?;
-        let list = control(picker::CLASS, w!("Windows"), tab, (16, 58, 488, 336), ID_LIST, text)?;
+        let mut choices = vec![];
+        for (i, (_, label)) in TABS.into_iter().enumerate() {
+            let group = if i == 0 { WS_GROUP.0 | tab } else { 0 };
+            let style = BS_AUTORADIOBUTTON as u32 | BS_PUSHLIKE as u32 | group;
+            let choice = control(button, label, style, (16 + i as i32 * 244, 52, 244, 34), ID_TAB + i, strong)?;
+            check(choice, i == 0);
+            theme::set_button_kind(choice, Kind::Tab);
+            choices.push(choice);
+        }
+        let list = control(picker::CLASS, w!("Windows and screens"), tab | WS_GROUP.0, (16, 96, 488, 336), ID_LIST, text)?;
         let radio = |label: PCWSTR, column: i32, first: bool, id: usize| {
             let group = if first { WS_GROUP.0 | tab } else { 0 };
             let x = 16 + column * 78 + column / 3 * 24;
-            control(button, label, BS_AUTORADIOBUTTON as u32 | BS_PUSHLIKE as u32 | group, (x, 406, 74, 30), id, strong)
+            let choice = control(button, label, BS_AUTORADIOBUTTON as u32 | BS_PUSHLIKE as u32 | group, (x, 444, 74, 30), id, strong)?;
+            theme::set_button_kind(choice, Kind::Choice);
+            windows::core::Result::Ok(choice)
         };
-        let mut choices = vec![];
         for (i, (resolution, label)) in RESOLUTIONS.into_iter().enumerate() {
             let choice = radio(label, i as i32, i == 0, ID_RESOLUTION + i)?;
             check(choice, resolution == quality.resolution);
@@ -188,23 +209,22 @@ pub fn run(
             check(choice, fps == quality.fps);
             choices.push(choice);
         }
-        let start = control(button, w!("Start streaming"), tab | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32, (16, 448, 488, 42), ID_START, strong)?;
-        let status = control(label, w!(""), SS_NOPREFIX_STYLE, (16, 500, 488, 40), 0, text)?;
-        let user = control(label, w!(""), SS_NOPREFIX_STYLE | SS_ENDELLIPSIS_STYLE, (16, 546, 380, 16), 0, small)?;
+        let start = control(button, w!("Start streaming"), tab | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32, (16, 486, 488, 42), ID_START, strong)?;
+        let status = control(label, w!(""), SS_NOPREFIX_STYLE, (16, 538, 488, 40), 0, text)?;
+        let user = control(label, w!(""), SS_NOPREFIX_STYLE | SS_ENDELLIPSIS_STYLE, (16, 584, 380, 16), 0, small)?;
         let version = HSTRING::from(concat!("v", env!("CARGO_PKG_VERSION")));
-        let version = control(label, PCWSTR(version.as_ptr()), SS_RIGHT_STYLE, (404, 546, 100, 16), 0, small)?;
+        let version = control(label, PCWSTR(version.as_ptr()), SS_RIGHT_STYLE, (404, 584, 100, 16), 0, small)?;
         let _ = ShowWindow(version, SW_SHOW);
 
         theme::set_text_color(brand, theme::BRAND);
         theme::set_button_kind(login, Kind::Primary);
         theme::set_button_kind(refresh, Kind::Secondary);
         theme::set_button_kind(start, Kind::Primary);
-        choices.iter().for_each(|&choice| theme::set_button_kind(choice, Kind::Choice));
         [user, version].into_iter().for_each(|label| theme::set_text_color(label, theme::MUTED));
 
         let mut ui = Ui {
             window, login, login_status, refresh, list, start, status, whip_url,
-            main_view: [&[logo, brand, refresh, list, start, status, user], &choices[..]].concat(), user, choices, quality,
+            main_view: [&[logo, brand, refresh, list, start, status, user], &choices[..]].concat(), user, choices, quality, tab: Tab::Applications,
             key: saved_key.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()),
             config, running: None, logging_in: None, tray: Tray::new(window)?,
             instance: Some(single_instance), update: None, hidden_at: None, closing: false,
@@ -217,7 +237,7 @@ pub fn run(
             ui.open();
         }
         if first_run {
-            ui.tray.notify("Botchini Desktop is in the tray", "Click its icon to pick a window. Right-click it to quit.");
+            ui.tray.notify("Botchini Desktop is in the tray", "Click its icon to start streaming. Right-click it to quit.");
         } else if update::should_announce() {
             ui.tray.notify("Botchini Desktop", concat!("Updated to v", env!("CARGO_PKG_VERSION"), "."));
         }
@@ -302,6 +322,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     }
                     (id, BN_CLICKED) if (ID_FPS..ID_FPS + FRAME_RATES.len()).contains(&id) => {
                         ui.set_quality(Quality { fps: FRAME_RATES[id - ID_FPS], ..ui.quality });
+                    }
+                    (id, BN_CLICKED) if (ID_TAB..ID_TAB + TABS.len()).contains(&id) => {
+                        ui.show_tab(TABS[id - ID_TAB].0);
                     }
                     (ID_LIST, LBN_DBLCLK) if ui.running.is_none() => ui.toggle(),
                     _ => return false,
@@ -418,7 +441,7 @@ impl Ui {
         if logged_in {
             self.refresh();
         } else {
-            picker::set_windows(vec![]);
+            picker::set_targets(vec![]);
             self.set_status("");
         }
         self.focus();
@@ -460,9 +483,9 @@ impl Ui {
         unsafe {
             if !self.is_open() {
                 if self.running.is_none() && self.key.is_some() {
-                    self.list_windows();
+                    self.list_targets();
                 }
-                picker::show_thumbnails();
+                picker::show_previews();
                 if let Some(at) = self.tray.popup_position() {
                     let _ = SetWindowPos(self.window, None, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
@@ -476,7 +499,7 @@ impl Ui {
     fn hide(&mut self) {
         if self.is_open() {
             let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
-            picker::hide_thumbnails();
+            picker::hide_previews();
             self.hidden_at = Some(Instant::now());
             self.restart_if_idle();
         }
@@ -514,18 +537,37 @@ impl Ui {
     }
 
     fn refresh(&mut self) {
-        self.list_windows();
-        self.set_status(&if can_hide_border() {
-            PICK_A_WINDOW.to_owned()
-        } else {
-            format!("{PICK_A_WINDOW}\r\nNotifications and overlays on top of it will show.")
+        self.list_targets();
+        self.set_status(&match self.tab {
+            Tab::Screens => format!("{}\r\nEverything on it will show, notifications included.", self.prompt()),
+            Tab::Applications if can_hide_border() => self.prompt().to_owned(),
+            Tab::Applications => {
+                format!("{}\r\nNotifications and overlays on top of it will show.", self.prompt())
+            }
         });
     }
 
-    fn list_windows(&self) {
-        picker::set_windows(list_windows());
+    fn prompt(&self) -> &'static str {
+        match self.tab {
+            Tab::Applications => "Pick a window and start streaming.",
+            Tab::Screens => "Pick a screen and start streaming.",
+        }
+    }
+
+    fn show_tab(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.refresh();
+        }
+    }
+
+    fn list_targets(&self) {
+        picker::set_targets(match self.tab {
+            Tab::Applications => list_windows().into_iter().map(Target::Window).collect(),
+            Tab::Screens => list_screens().into_iter().map(Target::Screen).collect(),
+        });
         if self.is_open() {
-            picker::show_thumbnails();
+            picker::show_previews();
         }
     }
 
@@ -630,20 +672,26 @@ impl Ui {
             return self.stop();
         }
         let Some(key) = self.key.clone() else { return };
-        let Some(window) = picker::selected() else {
-            return self.set_error("Pick a window first.");
+        let Some(target) = picker::selected() else {
+            return self.set_error(match self.tab {
+                Tab::Applications => "Pick a window first.",
+                Tab::Screens => "Pick a screen first.",
+            });
         };
+        let whole_screen = matches!(target, Target::Screen(_));
 
         let session = Arc::new(Session::default());
         let mut config = (self.config)(key, self.quality);
-        config.hide_border = config.hide_border && self.show_in_captures(false);
-        let title = window.title.clone();
+        if config.hide_border || whole_screen {
+            config.hide_border &= self.show_in_captures(false) || whole_screen;
+        }
+        let title = target.title().to_owned();
         let thread = {
             let session = session.clone();
             // Window handles are plain numbers, but the type isn't allowed across threads
             let notify = self.window.0 as isize;
             std::thread::spawn(move || {
-                let run = || session::run(config, Source::Window(window), &session).map_err(|e| e.to_string());
+                let run = || session::run(config, Source::Share(target), &session).map_err(|e| e.to_string());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
                     .unwrap_or_else(|_| Err("internal error, see botchini-desktop.log".into()));
                 let _ = unsafe {
@@ -653,7 +701,7 @@ impl Ui {
             })
         };
         self.tray.set_live(Some(title.clone()));
-        self.running = Some(Running { session, thread, title, live_since: None, counted: None });
+        self.running = Some(Running { session, thread, title, whole_screen, live_since: None, counted: None });
         self.set_streaming(true);
         self.set_status("Connecting…");
     }
@@ -705,7 +753,7 @@ impl Ui {
                 self.show_user_name(&login.user);
                 self.show_view();
                 self.open();
-                self.set_status(&format!("Logged in as {} on {}. {PICK_A_WINDOW}", login.user, login.server));
+                self.set_status(&format!("Logged in as {} on {}. {}", login.user, login.server, self.prompt()));
             }
             Err(e) => {
                 crate::log_warn!("login failed: {e}");
@@ -761,6 +809,7 @@ impl Ui {
         let live = running.live_since.get_or_insert_with(Instant::now).elapsed().as_secs();
         let audio = match &*running.session.audio.lock().unwrap() {
             None => "Audio is starting".to_string(),
+            Some(Ok(())) if running.whole_screen => "With the computer's sound, except the Discord app".to_string(),
             Some(Ok(())) => "With the app's audio".to_string(),
             Some(Err(e)) => format!("NO AUDIO: {e}"),
         };
@@ -800,7 +849,7 @@ impl Ui {
         self.show_in_captures(true);
         self.tray.set_live(None);
         self.set_streaming(false);
-        self.list_windows();
+        self.list_targets();
         let status = match &result {
             Ok(reason) => format!("Stream ended: {reason}."),
             Err(e) => format!("Stream failed: {e}"),

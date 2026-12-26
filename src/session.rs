@@ -2,6 +2,8 @@
 //! them together.
 
 #[cfg(windows)]
+use std::cell::RefCell;
+#[cfg(windows)]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -10,15 +12,22 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use crate::audio::AudioEncoder;
 use crate::bitrate;
+#[cfg(windows)]
+use crate::loopback::Apps;
 use crate::pattern::{self, Pattern};
 use crate::publisher::{Msg, Publisher, Stats};
 use crate::video::{self, VideoConfig, VideoSource};
+#[cfg(windows)]
+use crate::window::Target;
 use crate::{telemetry, BoxErr};
+
+#[cfg(windows)]
+const DISCORD_CHECK: Duration = Duration::from_secs(1);
 
 pub enum Source {
     Pattern { width: usize, height: usize },
     #[cfg(windows)]
-    Window(crate::window::WindowInfo),
+    Share(crate::window::Target),
 }
 
 pub struct Config {
@@ -67,18 +76,20 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
     // The capture starts first, so a window that can't be captured never opens a room
     #[cfg(windows)]
     let audio_pid = Arc::new(AtomicU32::new(match &source {
-        Source::Window(window) => window.pid,
+        Source::Share(Target::Window(window)) => window.pid,
         _ => 0,
     }));
     let app = match &source {
         Source::Pattern { .. } => None,
         #[cfg(windows)]
-        Source::Window(window) => crate::app_name::of(window),
+        Source::Share(Target::Window(window)) => crate::app_name::of(window),
+        #[cfg(windows)]
+        Source::Share(Target::Screen(_)) => None,
     };
     let video_source: Box<dyn VideoSource> = match &source {
         &Source::Pattern { width, height } => Box::new(Pattern { width, height }),
         #[cfg(windows)]
-        Source::Window(window) => capture_window(window, &config, session, &audio_pid)?,
+        Source::Share(target) => capture_target(target, &config, session, &audio_pid)?,
     };
 
     let video = {
@@ -141,35 +152,36 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
 }
 
 #[cfg(windows)]
-fn capture_window(
-    window: &crate::window::WindowInfo,
+fn capture_target(
+    target: &Target,
     config: &Config,
     session: &Arc<Session>,
     audio_pid: &Arc<AtomicU32>,
 ) -> Result<Box<dyn VideoSource>, BoxErr> {
-    use crate::capture::{list_windows, monitor_size, Size, WindowCapture};
+    use crate::capture::{list_windows, monitor_size, Capture, Size};
 
     let (fps, limit) = (config.video.fps, config.resolution.limit());
     let on_screen = config.hide_border
-        && crate::screen::check(window)
+        && crate::screen::check(target)
             .inspect_err(|e| crate::log_warn!("could not hide the border: {e}"))
             .is_ok();
     let covered = session.covered.clone();
-    let capture = move |window: &crate::window::WindowInfo, size| {
+    let capture = move |target: &Target, size| {
         if on_screen {
-            return Ok(WindowCapture::start_on_screen(window, size, fps, covered.clone()));
+            return Ok(Capture::start_on_screen(target, size, fps, covered.clone()));
         }
-        WindowCapture::start(window, size, fps)
+        Capture::start(target, size, fps)
     };
-    if !crate::league::is_league(window) {
-        return Ok(Box::new(capture(window, Size::UpTo(limit.0, limit.1))?));
-    }
+    let window = match target {
+        Target::Window(window) if crate::league::is_league(window) => window,
+        _ => return Ok(Box::new(capture(target, Size::UpTo(limit.0, limit.1))?)),
+    };
     let (session, audio_pid) = (session.clone(), audio_pid.clone());
     let (width, height) = config.resolution.canvas(monitor_size(window).unwrap_or((1920, 1080)));
     Ok(Box::new(crate::league::LeagueCapture::start(
         window,
         Box::new(list_windows),
-        Box::new(move |window| Ok(Box::new(capture(window, Size::Exactly(width, height))?))),
+        Box::new(move |window| Ok(Box::new(capture(&Target::Window(window.clone()), Size::Exactly(width, height))?))),
         Box::new(move |window| {
             audio_pid.store(window.pid, Ordering::Relaxed);
             *session.title.lock().unwrap() = Some(window.title.clone());
@@ -191,31 +203,58 @@ fn run_audio(
             pattern::beep(epoch, done, tx)
         }
         #[cfg(windows)]
-        Source::Window(window) => {
-            // Apps opened from the desktop are children of Explorer, so its audio would be
-            // nearly everything, Discord included
-            if window.process.eq_ignore_ascii_case("explorer.exe") {
-                return Err("File Explorer windows are shared without sound".into());
-            }
-            let mut encoder = AudioEncoder::new(tx)?;
-            loop {
-                let pid = audio_pid.load(Ordering::Relaxed);
-                let stop = || done.load(Ordering::Relaxed) || audio_pid.load(Ordering::Relaxed) != pid;
-                let started = || session.set_audio(Ok(()));
-                match crate::loopback::run(pid, epoch, stop, &mut encoder, started) {
-                    Ok(()) if !stop() => return Ok(()),
-                    Ok(()) => {}
-                    Err(e) => {
-                        session.set_audio(Err(e.to_string()));
-                        while !stop() {
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
+        // Apps opened from the desktop are children of Explorer, so its audio would be
+        // nearly everything, Discord included
+        Source::Share(Target::Window(window)) if window.process.eq_ignore_ascii_case("explorer.exe") => {
+            Err("File Explorer windows are shared without sound".into())
+        }
+        #[cfg(windows)]
+        Source::Share(Target::Window(_)) => {
+            share_audio(epoch, &done, tx, session, || Ok(Apps::Only(audio_pid.load(Ordering::Relaxed))))
+        }
+        #[cfg(windows)]
+        Source::Share(Target::Screen(_)) => {
+            let find = || crate::discord::running().map(|pid| Apps::Except(pid.unwrap_or(std::process::id())));
+            let mut found = (Instant::now(), find());
+            share_audio(epoch, &done, tx, session, move || {
+                if found.0.elapsed() > DISCORD_CHECK {
+                    found = (Instant::now(), find());
                 }
-                if done.load(Ordering::Relaxed) {
-                    return Ok(());
+                found.1.clone()
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+fn share_audio(
+    epoch: Instant,
+    done: &AtomicBool,
+    tx: mpsc::Sender<Msg>,
+    session: &Session,
+    apps: impl FnMut() -> Result<Apps, String>,
+) -> Result<(), BoxErr> {
+    let apps = RefCell::new(apps);
+    let wanted = || (apps.borrow_mut())();
+    let mut encoder = AudioEncoder::new(tx)?;
+    while !done.load(Ordering::Relaxed) {
+        let current = wanted();
+        let stop = || done.load(Ordering::Relaxed) || wanted() != current;
+        let started = || session.set_audio(Ok(()));
+        let result = match current.clone() {
+            Ok(apps) => crate::loopback::run(apps, epoch, stop, &mut encoder, started),
+            Err(e) => Err(e.into()),
+        };
+        match result {
+            Ok(()) if !stop() => return Ok(()),
+            Ok(()) => {}
+            Err(e) => {
+                session.set_audio(Err(e.to_string()));
+                while !stop() {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
     }
+    Ok(())
 }

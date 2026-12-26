@@ -29,6 +29,7 @@ pub enum Kind {
     Secondary,
     Danger,
     Choice,
+    Tab,
 }
 
 pub struct Theme {
@@ -121,7 +122,8 @@ pub fn draw_button(lparam: LPARAM) -> Option<LRESULT> {
         return Some(LRESULT(CDRF_DODEFAULT as isize));
     }
     let is = |state: NMCUSTOMDRAW_DRAW_STATE_FLAGS| draw.uItemState.0 & state.0 != 0;
-    let choice = kind == Kind::Choice as isize;
+    let tab = kind == Kind::Tab as isize;
+    let choice = tab || kind == Kind::Choice as isize;
     let checked = choice && unsafe { SendMessageW(button, BM_GETCHECK, None, None) }.0 == BST_CHECKED.0 as isize;
     let (normal, hover) = match kind {
         k if k == Kind::Primary as isize => (0x4f39f6, 0x615fff),
@@ -145,7 +147,15 @@ pub fn draw_button(lparam: LPARAM) -> Option<LRESULT> {
     let mut label = [0u16; 128];
     let len = unsafe { GetWindowTextW(button, &mut label) } as usize;
     fill_rect(draw.hdc, &draw.rc, BACKGROUND);
-    round_rect(draw.hdc, &draw.rc, px(6), fill, ring);
+    if tab {
+        let line = RECT { top: draw.rc.bottom - px(2), ..draw.rc };
+        fill_rect(draw.hdc, &line, if checked { BRAND } else { fill });
+        if focused {
+            round_rect(draw.hdc, &draw.rc, px(6), BACKGROUND, ring);
+        }
+    } else {
+        round_rect(draw.hdc, &draw.rc, px(6), fill, ring);
+    }
     let label = String::from_utf16_lossy(&label[..len]);
     draw_text(draw.hdc, &label, &draw.rc, with(|theme| theme.strong), text, DT_CENTER);
     Some(LRESULT(CDRF_SKIPDEFAULT as isize))

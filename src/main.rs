@@ -1,5 +1,5 @@
-//! Botchini desktop: shares one window, with only that app's audio, to the Botchini
-//! server over WHIP, using a per-user stream key.
+//! Botchini desktop: shares one window, with only that app's audio, or a whole screen to the
+//! Botchini server over WHIP, using a per-user stream key.
 //!
 //! Without arguments on Windows it opens the window picker. `--window` and `--pattern`
 //! publish straight from the command line.
@@ -13,6 +13,8 @@ mod audio;
 mod bitrate;
 #[cfg(windows)]
 mod capture;
+#[cfg(any(windows, test))]
+mod discord;
 #[cfg(any(windows, test))]
 mod grid;
 mod image;
@@ -66,7 +68,7 @@ const SETTINGS: &str = "settings.json";
 pub type BoxErr = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "botchini-desktop", version, about = "Shares one window to Botchini, with its audio")]
+#[command(name = "botchini-desktop", version, about = "Shares one window or screen to Botchini, with its audio")]
 struct Args {
     /// Full WHIP URL, e.g. https://botchini.example.com/api/whip
     #[arg(long, env = "BOTCHINI_WHIP_URL", default_value = "https://botchini.luca.codes/api/whip")]
@@ -201,12 +203,12 @@ fn run(args: Args) -> Result<(), BoxErr> {
     telemetry::set_key(key.as_deref().map(str::trim).filter(|key| !key.is_empty()));
     let source = match (&args.window, args.pattern) {
         #[cfg(windows)]
-        (Some(title), _) => Source::Window(
+        (Some(title), _) => Source::Share(window::Target::Window(
             capture::list_windows()
                 .into_iter()
                 .find(|w| w.title.contains(title.as_str()))
                 .ok_or_else(|| format!("no window title contains '{title}'"))?,
-        ),
+        )),
         #[cfg(windows)]
         (None, false) => {
             let (whip_url, update_url) = (args.whip_url.clone(), args.update_url.clone());
