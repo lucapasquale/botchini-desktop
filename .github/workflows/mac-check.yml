@@ -8,7 +8,7 @@ permissions:
 jobs:
   check:
     runs-on: macos-15-intel
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -24,7 +24,7 @@ jobs:
           mkdir /tmp/t && cp .github/check/whip.js /tmp/t && cd /tmp/t && npm init -y >/dev/null && npm i playwright >/dev/null && npx playwright install chromium | tail -1
       - name: Check
         run: |
-          set +e
+          set +ex; set -x
           cd /tmp/t
           ditto -x -k "$GITHUB_WORKSPACE/app/botchini-desktop-macos.zip" /Applications
           bin="/Applications/Botchini Desktop.app/Contents/MacOS/botchini-desktop"
@@ -35,9 +35,9 @@ jobs:
           python3 -c "
           import wave,math,array
           w=wave.open('/tmp/t/g.wav','w');w.setparams((2,2,48000,0,'NONE',''));w.writeframes(array.array('h',[int(8000*math.sin(i//2*440*6.28318/48000)) for i in range(48000*2*170)]).tobytes())"
-          printf 'hello from a window' > /tmp/t/note.txt; open -a TextEdit /tmp/t/note.txt; sleep 4
+          printf 'hello from a window' > /tmp/t/note.txt; run 20 open -a TextEdit /tmp/t/note.txt; sleep 4
           echo '<title>tonepage</title><audio src=g.wav autoplay loop controls></audio>' > page.html
-          open -a "Google Chrome" --args --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check --use-mock-keychain file:///tmp/t/page.html; sleep 10
+          echo "== chrome"; run 20 open -a "Google Chrome" --args --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check --use-mock-keychain file:///tmp/t/page.html; sleep 10
           cat > cap.swift <<'S'
           import ScreenCaptureKit
           import AVFoundation
@@ -57,7 +57,7 @@ jobs:
           try s.addStreamOutput(o, type: .audio, sampleHandlerQueue: DispatchQueue(label: "a"))
           try await s.startCapture(); try await Task.sleep(nanoseconds: 4_000_000_000); print("BASELINE", o.n, o.peak)
           S
-          cp cap.swift main.swift; swiftc -o cap main.swift 2>&1 | grep error; run 15 ./cap
+          echo "== swiftc"; cp cap.swift main.swift; run 120 swiftc -o cap main.swift 2>&1 | grep error; echo "== cap"; run 15 ./cap; echo "== list"
           run 20 "$bin" --list-windows
           screencapture -x desk.png; show desk.png
           for args in "--screen" "--window tonepage" "--window note.txt"; do
