@@ -8,10 +8,17 @@ use crate::BoxErr;
 
 pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/lucapasquale/botchini-desktop/releases/latest";
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+#[cfg(windows)]
 pub const HIDDEN_ARG: &str = "--tray";
+#[cfg(windows)]
 const ASSET: &str = "botchini-desktop.exe";
+#[cfg(target_os = "macos")]
+const ASSET: &str = "botchini-desktop-macos.zip";
+#[cfg(target_os = "linux")]
+const ASSET: &str = "botchini-desktop.AppImage";
 const MAX_SIZE: u64 = 100 * 1024 * 1024;
 const RESTARTED: &str = "BOTCHINI_DESKTOP_RESTARTED";
+#[cfg(windows)]
 const ANNOUNCE: &str = "BOTCHINI_DESKTOP_ANNOUNCE_UPDATE";
 
 pub struct Update {
@@ -20,6 +27,17 @@ pub struct Update {
 }
 
 impl Update {
+    #[cfg(target_os = "macos")]
+    pub fn restart(&self) -> std::io::Result<()> {
+        Command::new("open").arg("-n").env(RESTARTED, &self.version).arg(&self.exe).spawn().map(drop)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn restart(&self) -> std::io::Result<()> {
+        Command::new(&self.exe).args(std::env::args_os().skip(1)).env(RESTARTED, &self.version).spawn().map(drop)
+    }
+
+    #[cfg(windows)]
     pub fn restart(&self, announce: bool) -> std::io::Result<()> {
         let args = std::env::args_os().skip(1).filter(|arg| arg != HIDDEN_ARG);
         let mut command = Command::new(&self.exe);
@@ -31,6 +49,7 @@ impl Update {
     }
 }
 
+#[cfg(windows)]
 pub fn should_announce() -> bool {
     std::env::var(ANNOUNCE).is_ok_and(|version| version == env!("CARGO_PKG_VERSION"))
 }
@@ -43,10 +62,7 @@ struct Release {
 }
 
 pub fn install_latest(release_url: &str) -> Result<Option<Update>, BoxErr> {
-    let exe = std::env::current_exe()?;
-    if release_url == "off" || is_backup(&exe) {
-        return Ok(None);
-    }
+    let Some(exe) = installed()?.filter(|_| release_url != "off") else { return Ok(None) };
     let latest = serde_json::from_slice(&get(release_url, Duration::from_secs(15))?)?;
     let Some(release) = newer_release(&latest, env!("CARGO_PKG_VERSION"))? else {
         return Ok(None);
@@ -61,6 +77,26 @@ pub fn install_latest(release_url: &str) -> Result<Option<Update>, BoxErr> {
     }
     replace(&exe, &new)?;
     Ok(Some(Update { version: release.version, exe }))
+}
+
+#[cfg(windows)]
+fn installed() -> Result<Option<PathBuf>, BoxErr> {
+    Ok(Some(std::env::current_exe()?).filter(|exe| !is_backup(exe)))
+}
+
+#[cfg(target_os = "linux")]
+fn installed() -> Result<Option<PathBuf>, BoxErr> {
+    Ok(std::env::var_os("APPIMAGE").map(PathBuf::from))
+}
+
+#[cfg(target_os = "macos")]
+fn installed() -> Result<Option<PathBuf>, BoxErr> {
+    let exe = std::env::current_exe()?;
+    let bundle = exe.ancestors().find(|path| path.extension().is_some_and(|extension| extension == "app"));
+    if bundle.is_some_and(|bundle| bundle.to_string_lossy().contains("/AppTranslocation/")) {
+        return Err("move Botchini Desktop to the Applications folder to get updates".into());
+    }
+    Ok(bundle.map(PathBuf::from))
 }
 
 fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, BoxErr> {
@@ -102,11 +138,59 @@ fn sha256(data: &[u8]) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(any(windows, test))]
 fn is_backup(exe: &Path) -> bool {
     exe.file_stem().is_some_and(|stem| stem.to_string_lossy().ends_with(".old"))
 }
 
+#[cfg(target_os = "linux")]
+fn replace(app_image: &Path, new: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let staged = app_image.with_extension("new");
+    std::fs::write(&staged, new)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&staged, app_image)
+}
+
+#[cfg(target_os = "macos")]
+fn replace(bundle: &Path, new: &[u8]) -> std::io::Result<()> {
+    let (folder, name) = (bundle.parent().unwrap_or(Path::new("/")), bundle.file_name().unwrap_or_default());
+    let staging = folder.join(format!(".botchini-desktop-update-{}", std::process::id()));
+    std::fs::create_dir(&staging)?;
+    let result = swap_bundle(bundle, new, &staging, &staging.join("new").join(name));
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn swap_bundle(bundle: &Path, new: &[u8], staging: &Path, unpacked: &Path) -> std::io::Result<()> {
+    let (zip, previous) = (staging.join("new.zip"), staging.join("previous.app"));
+    std::fs::write(&zip, new)?;
+    let status = Command::new("ditto").args(["-x", "-k"]).arg(&zip).arg(staging.join("new")).status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("could not unpack the update"));
+    }
+    let app = std::fs::read_dir(staging.join("new"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .ok_or_else(|| std::io::Error::other("the update has no app"))?;
+    if app != unpacked {
+        std::fs::rename(&app, unpacked)?;
+    }
+    std::fs::rename(bundle, &previous)?;
+    std::fs::rename(unpacked, bundle).inspect_err(|_| {
+        let _ = std::fs::rename(&previous, bundle);
+    })
+}
+
+#[cfg(windows)]
 fn replace(exe: &Path, new: &[u8]) -> std::io::Result<()> {
+    replace_exe(exe, new)
+}
+
+#[cfg(any(windows, test))]
+fn replace_exe(exe: &Path, new: &[u8]) -> std::io::Result<()> {
     let (staged, backup) = (exe.with_extension("new.exe"), exe.with_extension("old.exe"));
     std::fs::write(&staged, new)?;
     std::fs::rename(exe, &backup)?;
@@ -153,14 +237,29 @@ mod tests {
     fn replacing_keeps_the_previous_exe() {
         let dir = std::env::temp_dir().join(format!("botchini-update-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join(ASSET);
+        let exe = dir.join("botchini-desktop.exe");
         std::fs::write(&exe, "one").unwrap();
-        replace(&exe, b"two").unwrap();
-        replace(&exe, b"three").unwrap();
+        replace_exe(&exe, b"two").unwrap();
+        replace_exe(&exe, b"three").unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"three");
         assert_eq!(std::fs::read(dir.join("botchini-desktop.old.exe")).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         assert!(is_backup(&dir.join("botchini-desktop.old.exe")) && !is_backup(&exe));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_new_app_image_can_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("botchini-app-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = dir.join(ASSET);
+        std::fs::write(&app, "one").unwrap();
+        replace(&app, b"two").unwrap();
+        assert_eq!(std::fs::read(&app).unwrap(), b"two");
+        assert_eq!(std::fs::metadata(&app).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

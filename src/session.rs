@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
 use crate::audio::AudioEncoder;
 use crate::bitrate;
 #[cfg(windows)]
@@ -28,6 +27,8 @@ pub enum Source {
     Pattern { width: usize, height: usize },
     #[cfg(windows)]
     Share(crate::window::Target),
+    #[cfg(not(windows))]
+    Share(crate::platform::Share),
 }
 
 pub struct Config {
@@ -35,7 +36,6 @@ pub struct Config {
     pub stream_key: String,
     pub stun: Vec<String>,
     pub video: VideoConfig,
-    #[cfg(windows)]
     pub resolution: crate::quality::Resolution,
     #[cfg(windows)]
     pub hide_border: bool,
@@ -50,6 +50,7 @@ pub struct Session {
     pub stats: Stats,
     /// `Ok` once the audio flows, `Err` with the reason there is none.
     pub audio: Mutex<Option<Result<(), String>>>,
+    #[cfg(windows)]
     pub title: Mutex<Option<String>>,
     #[cfg(windows)]
     pub covered: Arc<AtomicBool>,
@@ -85,11 +86,17 @@ pub fn run(config: Config, source: Source, session: &Arc<Session>) -> Result<&'s
         Source::Share(Target::Window(window)) => crate::app_name::of(window),
         #[cfg(windows)]
         Source::Share(Target::Screen(_)) => None,
+        #[cfg(not(windows))]
+        Source::Share(share) => share.app(),
     };
     let video_source: Box<dyn VideoSource> = match &source {
         &Source::Pattern { width, height } => Box::new(Pattern { width, height }),
         #[cfg(windows)]
         Source::Share(target) => capture_target(target, &config, session, &audio_pid)?,
+        #[cfg(not(windows))]
+        Source::Share(share) => {
+            crate::platform::capture(share, config.resolution.limit(), config.video.fps, &session.stop)?
+        }
     };
 
     let video = {
@@ -222,6 +229,12 @@ fn run_audio(
                 }
                 found.1.clone()
             })
+        }
+        #[cfg(not(windows))]
+        Source::Share(share) => {
+            let mut encoder = AudioEncoder::new(tx)?;
+            let stop = || done.load(Ordering::Relaxed);
+            crate::platform::record(&share, epoch, stop, &mut encoder, || session.set_audio(Ok(())))
         }
     }
 }

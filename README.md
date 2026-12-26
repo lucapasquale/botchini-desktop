@@ -1,8 +1,14 @@
 # botchini-desktop
 
-Native Windows app that shares **one window**, with only that app's audio, or a **whole screen** to your
-server's screens page on Botchini. No browser tab, no OBS, no installer: a single
-portable `.exe`.
+Native app for Windows, macOS and Linux that shares **one window**, with only that app's audio, or a
+**whole screen** to your server's screens page on Botchini. No browser tab, no OBS, no installer:
+
+- [Windows](https://github.com/lucapasquale/botchini-desktop/releases/latest/download/botchini-desktop.exe)
+- [macOS](https://github.com/lucapasquale/botchini-desktop/releases/latest/download/botchini-desktop-macos.zip)
+- [Linux](https://github.com/lucapasquale/botchini-desktop/releases/latest/download/botchini-desktop.AppImage)
+
+Everything below is about Windows, except where it says otherwise. See [macOS](#macos) and
+[Linux](#linux) for how they differ.
 
 ## Usage
 
@@ -56,6 +62,31 @@ client when it ends, sound included. If neither is open for a minute, the stream
 the game's window mode to **Borderless**. With **Source**, the stream has the monitor's
 resolution.
 
+## macOS
+
+- macOS 13 or newer, Apple silicon or Intel. Window previews need macOS 14.
+- Unzip it and move **Botchini Desktop** to **Applications**, or it can't update itself.
+- The app isn't notarized, so macOS blocks it the first time: **System Settings → Privacy &
+  Security → Open Anyway**.
+- Allow it under **Privacy & Security → Screen Recording** when macOS asks, and reopen it.
+- A shared window has its app's sound. A shared screen has every app's except Discord's.
+
+## Linux
+
+- x86-64, PipeWire, and a desktop with a ScreenCast portal: GNOME, KDE Plasma, Hyprland, Sway.
+- Run `chmod +x botchini-desktop.AppImage` once.
+- The desktop asks which window or screen to share, so the app has no previews and can't tell
+  which app it is. Pick the sound in the app: every app except Discord, one app, or none.
+
+## macOS and Linux
+
+- The video is encoded on the CPU, which may not reach 60 fps.
+- There is no tray icon, no start at login and no League switching. Closing the window ends the
+  stream.
+- The app updates itself when it opens and every 6 hours, and asks to restart.
+- The login, settings and log are in `~/Library/Application Support/Botchini Desktop` on macOS and
+  `~/.config/botchini-desktop` on Linux.
+
 ## Limits
 
 - Windows 10 2004 or newer. Windows 10 draws a yellow border around a captured window, so there
@@ -83,9 +114,12 @@ app + children ─ WASAPI process loopback ─▶ PCM 48 kHz ─▶ Opus ──�
 | File | Role |
 |---|---|
 | `main.rs` | Command line, stream key storage |
-| `ui.rs` | The app's window |
+| `ui.rs` | The app's window on Windows |
+| `app.rs`, `app/` | The app's window on macOS and Linux |
+| `macos.rs`, `linux.rs` | Window, screen and sound capture on macOS and Linux |
+| `frames.rs` | Hands the newest picture to the encoder |
 | `picker.rs`, `grid.rs` | Window previews and their layout |
-| `theme.rs` | Colors, fonts and buttons |
+| `colors.rs`, `theme.rs` | Colors, and fonts and buttons on Windows |
 | `login.rs` | Discord login through the browser |
 | `tray.rs` | Tray icon and menu, single instance, start with Windows |
 | `update.rs` | Self-update |
@@ -115,6 +149,10 @@ scripts/build-windows.sh   # writes dist/botchini-desktop.exe
 cargo test
 ```
 
+On macOS, with `cmake` and `nasm`, `scripts/build-macos.sh` writes `dist/botchini-desktop-macos.zip`. On
+Linux, with `cmake`, `nasm`, `clang`, `libpipewire-0.3-dev` and `squashfs-tools`,
+`scripts/build-linux.sh` writes `dist/botchini-desktop.AppImage`.
+
 ## Release
 
 Merging to `main` publishes a release, which installed apps pick up by themselves. The patch
@@ -123,7 +161,8 @@ version goes up on each one. For a bigger step, set `version` in `Cargo.toml`.
 Changes to only `.md` files or `.github/` don't release. To release by hand, run the
 **Release** workflow on `main`.
 
-Each pull request builds the `.exe` too: download it from the workflow run to test it.
+Each release has the Windows, macOS and Linux files. Each pull request builds them too: download
+them from the workflow run to test them.
 
 ## Telemetry
 

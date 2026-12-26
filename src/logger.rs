@@ -36,16 +36,11 @@ pub struct Logger {
     file: Option<std::path::PathBuf>,
 }
 
-/// Log file candidates, in order: next to the exe (the visible record the
-/// user expects), else the OS temp dir (always writable). The first path
+/// Log file candidates, in order: the app's data folder (next to the exe on
+/// Windows, the visible record the user expects), else the OS temp dir (always writable). The first path
 /// that opens for append wins; `None` if none do.
 pub fn log_file_candidates() -> Vec<std::path::PathBuf> {
-    let mut v = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            v.push(dir.join("botchini-desktop.log"));
-        }
-    }
+    let mut v = Vec::from_iter(crate::data_file("botchini-desktop.log"));
     v.push(std::env::temp_dir().join("botchini-desktop.log"));
     v.push(std::path::PathBuf::from("botchini-desktop.log"));
     v

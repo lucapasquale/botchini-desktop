@@ -6,7 +6,9 @@ latest="${1#v}"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 if [ "$(printf '%s\n' "$version" "$latest" | sort -V | tail -n 1)" = "$latest" ]; then
   version="${latest%.*}.$((${latest##*.} + 1))"
-  sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
+  awk -v version="$version" '!done && /^version = / { $0 = "version = \"" version "\""; done = 1 } { print }' \
+    Cargo.toml > Cargo.toml.new
+  mv Cargo.toml.new Cargo.toml
   cargo update --quiet --workspace
 fi
 echo "$version"

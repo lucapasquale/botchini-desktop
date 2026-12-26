@@ -1,7 +1,7 @@
 //! Window listing, window and screen capture (Windows.Graphics.Capture).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -30,6 +30,7 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
+use crate::frames::{Picture, Shared};
 use crate::image::{draw_bgra, fit, I420};
 use crate::screen::ScreenCapture;
 use crate::video::VideoSource;
@@ -161,34 +162,6 @@ fn process_path(pid: u32) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-/// Newest captured picture, packed BGRA.
-#[derive(Default)]
-struct Picture {
-    bgra: Vec<u8>,
-    width: usize,
-    height: usize,
-    fresh: bool,
-}
-
-#[derive(Clone, Default)]
-pub struct Shared {
-    picture: Arc<Mutex<Picture>>,
-    pub closed: Arc<AtomicBool>,
-    pub gap: Duration,
-}
-
-impl Shared {
-    pub fn store(&self, rows: &[u8], pitch: usize, width: usize, height: usize, finish: impl FnOnce(&mut [u8])) {
-        let mut picture = self.picture.lock().unwrap();
-        picture.bgra.clear();
-        for row in rows.chunks(pitch).take(height) {
-            picture.bgra.extend_from_slice(&row[..width * 4]);
-        }
-        finish(&mut picture.bgra);
-        (picture.width, picture.height, picture.fresh) = (width, height, true);
-    }
-}
-
 enum Control {
     Graphics(Option<CaptureControl<Handler, BoxErr>>),
     Screen { capture: ScreenCapture, target: Target, fps: u32 },
@@ -263,14 +236,8 @@ impl VideoSource for Capture {
         if finished || self.shared.closed.load(Ordering::Relaxed) {
             return false;
         }
-        {
-            // Swapping the buffers keeps the capture thread from waiting for the conversion
-            let mut newest = self.shared.picture.lock().unwrap();
-            if !newest.fresh {
-                return true;
-            }
-            newest.fresh = false;
-            std::mem::swap(&mut *newest, &mut self.picture);
+        if !self.shared.take(&mut self.picture) {
+            return true;
         }
         let Picture { bgra, width, height, .. } = &self.picture;
         let image = image.get_or_insert_with(|| {

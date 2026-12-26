@@ -1,10 +1,10 @@
 use clap::ValueEnum;
 use serde_json::{json, Value};
 
+#[cfg(any(windows, test))]
 use crate::image::fit;
 
 pub const MAX_FPS: u32 = 60;
-#[cfg(windows)]
 pub const FRAME_RATES: [u32; 3] = [15, 30, 60];
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -25,6 +25,7 @@ impl Resolution {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub fn canvas(self, monitor: (usize, usize)) -> (usize, usize) {
         let (width, height) = self.limit();
         match self {
