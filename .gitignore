@@ -3,6 +3,6 @@ stream-key.txt
 *.pdb
 *.log
 /.cargo/
-/dist/*.exe
+/dist/
 .env
 *.env

@@ -11,17 +11,12 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BACKGROUND: u32 = 0x101828;
-pub const CARD: u32 = 0x1e2939;
-pub const CARD_HOVER: u32 = 0x364153;
-pub const THUMBNAIL: u32 = 0x030712;
-pub const TEXT: u32 = 0xe5e7eb;
-pub const MUTED: u32 = 0x99a1af;
-pub const DISABLED: u32 = 0x6a7282;
-pub const BRAND: u32 = 0xc27aff;
-pub const RING: u32 = 0x7c86ff;
-pub const ERROR: u32 = 0xff6467;
-const WHITE: u32 = 0xffffff;
+pub use crate::colors::{
+    BACKGROUND, BRAND, CARD, CARD_HOVER, DANGER, DISABLED, ERROR, MUTED, PRIMARY, RING, TEXT, THUMBNAIL, WHITE,
+};
+
+const PRIMARY_HOVER: u32 = 0x615fff;
+const DANGER_HOVER: u32 = 0xfb2c36;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -126,8 +121,8 @@ pub fn draw_button(lparam: LPARAM) -> Option<LRESULT> {
     let choice = tab || kind == Kind::Choice as isize;
     let checked = choice && unsafe { SendMessageW(button, BM_GETCHECK, None, None) }.0 == BST_CHECKED.0 as isize;
     let (normal, hover) = match kind {
-        k if k == Kind::Primary as isize => (0x4f39f6, 0x615fff),
-        k if k == Kind::Danger as isize => (0xe7000b, 0xfb2c36),
+        k if k == Kind::Primary as isize => (PRIMARY, PRIMARY_HOVER),
+        k if k == Kind::Danger as isize => (DANGER, DANGER_HOVER),
         _ => (CARD_HOVER, 0x4a5565),
     };
     let (fill, text) = match () {

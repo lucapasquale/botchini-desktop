@@ -21,61 +21,99 @@ env:
   LLVM_MINGW_SHA256: 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be
 
 jobs:
-  build:
+  version:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
+      latest: ${{ steps.version.outputs.latest }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Install build tools
+      - id: version
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "version=$(.github/scripts/set-release-version.sh "$latest")" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: windows
+            runner: ubuntu-latest
+            file: botchini-desktop.exe
+          - system: linux
+            runner: ubuntu-24.04
+            file: botchini-desktop.AppImage
+          - system: macos
+            runner: macos-latest
+            file: botchini-desktop-macos.zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm
+          sudo apt-get install -y nasm clang libclang-dev libpipewire-0.3-dev squashfs-tools
+
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: brew install nasm
+
+      - name: Install llvm-mingw
+        if: matrix.system == 'windows'
+        run: |
           curl -sSLf -o "$RUNNER_TEMP/llvm-mingw.tar.xz" "$LLVM_MINGW_URL/$LLVM_MINGW.tar.xz"
           echo "$LLVM_MINGW_SHA256  $RUNNER_TEMP/llvm-mingw.tar.xz" | sha256sum -c
           tar -xf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP"
 
       - name: Set version
-        id: version
-        run: |
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          version=$(.github/scripts/set-release-version.sh "$latest")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: .github/scripts/set-release-version.sh "${{ needs.version.outputs.latest }}"
 
       - name: Test
+        if: matrix.system != 'windows'
         run: cargo test --locked
 
       - name: Build
         run: |
-          export PATH="$RUNNER_TEMP/$LLVM_MINGW/bin:$PATH"
-          scripts/build-windows.sh
+          if [ "${{ matrix.system }}" = windows ]; then
+            export PATH="$RUNNER_TEMP/$LLVM_MINGW/bin:$PATH"
+          fi
+          scripts/build-${{ matrix.system }}.sh
 
       - uses: actions/upload-artifact@v7
         with:
-          name: botchini-desktop-${{ steps.version.outputs.version }}
-          path: dist/botchini-desktop.exe
+          name: botchini-desktop-${{ needs.version.outputs.version }}-${{ matrix.system }}
+          path: dist/${{ matrix.file }}
           if-no-files-found: error
 
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: botchini-desktop-${{ needs.build.outputs.version }}
+          pattern: botchini-desktop-${{ needs.version.outputs.version }}-*
+          merge-multiple: true
 
       - name: Publish
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          gh release create "v$VERSION" botchini-desktop.exe \
+          gh release create "v$VERSION" \
+            botchini-desktop.exe botchini-desktop-macos.zip botchini-desktop.AppImage \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "v$VERSION" \

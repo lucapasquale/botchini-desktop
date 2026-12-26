@@ -1,0 +1,15 @@
+pub const BACKGROUND: u32 = 0x101828;
+pub const CARD: u32 = 0x1e2939;
+pub const CARD_HOVER: u32 = 0x364153;
+#[cfg(not(target_os = "linux"))]
+pub const THUMBNAIL: u32 = 0x030712;
+pub const TEXT: u32 = 0xe5e7eb;
+pub const MUTED: u32 = 0x99a1af;
+#[cfg(not(target_os = "linux"))]
+pub const DISABLED: u32 = 0x6a7282;
+pub const BRAND: u32 = 0xc27aff;
+pub const RING: u32 = 0x7c86ff;
+pub const ERROR: u32 = 0xff6467;
+pub const WHITE: u32 = 0xffffff;
+pub const PRIMARY: u32 = 0x4f39f6;
+pub const DANGER: u32 = 0xe7000b;

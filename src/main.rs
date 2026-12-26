@@ -1,27 +1,30 @@
 //! Botchini desktop: shares one window, with only that app's audio, or a whole screen to the
 //! Botchini server over WHIP, using a per-user stream key.
 //!
-//! Without arguments on Windows it opens the window picker. `--window` and `--pattern`
+//! Without arguments it opens the app's window. `--window`, `--screen` and `--pattern`
 //! publish straight from the command line.
 
 // A double-click must not open a console next to the app
 #![windows_subsystem = "windows"]
 
+#[cfg(not(windows))]
+mod app;
 #[cfg(any(windows, test))]
 mod app_name;
 mod audio;
 mod bitrate;
 #[cfg(windows)]
 mod capture;
+mod colors;
 #[cfg(any(windows, test))]
 mod discord;
+mod frames;
 #[cfg(any(windows, test))]
 mod grid;
 mod image;
 #[cfg(any(windows, test))]
 mod league;
 mod logger;
-#[cfg(any(windows, test))]
 mod login;
 #[cfg(windows)]
 mod loopback;
@@ -30,6 +33,12 @@ mod mf;
 mod pattern;
 #[cfg(windows)]
 mod picker;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
 mod publisher;
 mod quality;
 #[cfg(windows)]
@@ -42,7 +51,6 @@ mod theme;
 mod tray;
 #[cfg(windows)]
 mod ui;
-#[cfg(any(windows, test))]
 mod update;
 mod video;
 mod whip;
@@ -50,6 +58,7 @@ mod whip;
 mod window;
 
 use std::error::Error;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(unix)]
@@ -62,7 +71,6 @@ use quality::{Quality, Resolution, MAX_FPS};
 use session::{Config, Session, Source};
 use video::VideoConfig;
 
-#[cfg(windows)]
 const SETTINGS: &str = "settings.json";
 
 pub type BoxErr = Box<dyn Error + Send + Sync>;
@@ -75,7 +83,7 @@ struct Args {
     whip_url: String,
 
     /// Per-user stream key (shown once on the screens page, OBS tab). Falls
-    /// back to BOTCHINI_STREAM_KEY, then to a small config file next to the exe.
+    /// back to BOTCHINI_STREAM_KEY, then to the key saved by the app's login.
     #[arg(long, env = "BOTCHINI_STREAM_KEY")]
     stream_key: Option<String>,
 
@@ -112,9 +120,13 @@ struct Args {
     #[arg(long)]
     pattern: bool,
 
-    /// Windows only: share the first window whose title contains this, without the UI.
+    /// Windows and macOS only: share the first window whose title contains this, without the UI.
     #[arg(long)]
     window: Option<String>,
+
+    /// macOS and Linux only: share a screen without the UI. On Linux the desktop asks which.
+    #[arg(long)]
+    screen: bool,
 
     /// Where logs and stream metrics go, or `off`. Defaults to the server of the WHIP URL.
     #[arg(long, env = "BOTCHINI_TELEMETRY_URL")]
@@ -133,8 +145,7 @@ struct Args {
     #[arg(long, hide = true)]
     media_foundation: bool,
 
-    /// Windows only: where the app looks for its latest release when it opens, or `off`.
-    #[cfg(windows)]
+    /// Where the app looks for its latest release when it opens, or `off`.
     #[arg(long, env = "BOTCHINI_UPDATE_URL", default_value = update::LATEST_RELEASE_URL)]
     update_url: String,
 
@@ -143,7 +154,7 @@ struct Args {
     #[arg(long)]
     tray: bool,
 
-    /// Windows only: list capturable windows and exit.
+    /// Windows and macOS only: list capturable windows and exit.
     #[arg(long)]
     list_windows: bool,
 }
@@ -198,10 +209,45 @@ fn run(args: Args) -> Result<(), BoxErr> {
         }
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if args.list_windows {
+        for share in platform::list()? {
+            println!("{:<28} {}", share.app, share.name);
+        }
+        return Ok(());
+    }
 
     let key = args.stream_key.clone().or_else(load_key);
     telemetry::set_key(key.as_deref().map(str::trim).filter(|key| !key.is_empty()));
     let source = match (&args.window, args.pattern) {
+        #[cfg(target_os = "macos")]
+        (Some(title), _) => Source::Share(
+            platform::list()?
+                .into_iter()
+                .find(|share| share.kind == platform::Kind::Window && share.name.contains(title.as_str()))
+                .ok_or_else(|| format!("no window title contains '{title}'"))?,
+        ),
+        #[cfg(target_os = "macos")]
+        (None, false) if args.screen => Source::Share(
+            platform::list()?.into_iter().find(|share| share.kind == platform::Kind::Screen).ok_or("no screen found")?,
+        ),
+        #[cfg(target_os = "linux")]
+        (None, false) if args.screen => {
+            Source::Share(platform::Share { sound: platform::Sound::AllButDiscord })
+        }
+        #[cfg(target_os = "linux")]
+        (Some(_), _) => return Err("--window doesn't work on Linux, use --screen".into()),
+        #[cfg(not(windows))]
+        (None, false) => {
+            let options = app::Options {
+                key,
+                whip_url: args.whip_url.clone(),
+                update_url: args.update_url.clone(),
+                quality: args.quality(load_quality()),
+                config: Box::new(move |key, quality| config(&args, key, quality)),
+            };
+            return app::run(options);
+        }
         #[cfg(windows)]
         (Some(title), _) => Source::Share(window::Target::Window(
             capture::list_windows()
@@ -226,8 +272,8 @@ fn run(args: Args) -> Result<(), BoxErr> {
     };
 
     let key = key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).ok_or(
-        "no stream key: pass --stream-key, set BOTCHINI_STREAM_KEY, or create stream-key.txt \
-         next to the app (log in from the app's window, or get one on your server's screens page)",
+        "no stream key: pass --stream-key, set BOTCHINI_STREAM_KEY, or log in from the app's \
+         window",
     )?;
     let session = Arc::new(Session::default());
     #[cfg(unix)]
@@ -247,7 +293,6 @@ fn config(args: &Args, stream_key: String, quality: Quality) -> Config {
             #[cfg(windows)]
             gpu: !args.cpu,
         },
-        #[cfg(windows)]
         resolution: quality.resolution,
         #[cfg(windows)]
         hide_border: args.hide_border || !capture::can_hide_border(),
@@ -265,24 +310,35 @@ fn parse_size(s: &str) -> Result<(u32, u32), Box<dyn Error + Send + Sync>> {
     ))
 }
 
-/// The stream key is kept next to the app.
 fn key_path() -> Option<PathBuf> {
-    beside_exe("stream-key.txt")
+    data_file("stream-key.txt")
 }
 
-fn beside_exe(name: &str) -> Option<PathBuf> {
+#[cfg(windows)]
+pub fn data_file(name: &str) -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join(name))
 }
 
-#[cfg(windows)]
+#[cfg(not(windows))]
+pub fn data_file(name: &str) -> Option<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let folder = if cfg!(target_os = "macos") {
+        home()?.join("Library/Application Support/Botchini Desktop")
+    } else {
+        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
+        config.or_else(|| Some(home()?.join(".config")))?.join("botchini-desktop")
+    };
+    std::fs::create_dir_all(&folder).ok()?;
+    Some(folder.join(name))
+}
+
 fn load_quality() -> Quality {
-    let settings = beside_exe(SETTINGS).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+    let settings = data_file(SETTINGS).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
     Quality::from_json(&serde_json::from_str(&settings).unwrap_or_default())
 }
 
-#[cfg(windows)]
 fn save_quality(quality: Quality) -> std::io::Result<()> {
-    std::fs::write(beside_exe(SETTINGS).ok_or(std::io::ErrorKind::NotFound)?, quality.to_json().to_string())
+    std::fs::write(data_file(SETTINGS).ok_or(std::io::ErrorKind::NotFound)?, quality.to_json().to_string())
 }
 
 fn load_key() -> Option<String> {
@@ -290,15 +346,17 @@ fn load_key() -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
-#[cfg(windows)]
 fn save_key(key: &str) -> std::io::Result<()> {
     if load_key().as_deref() == Some(key) {
         return Ok(());
     }
-    std::fs::write(key_path().ok_or(std::io::ErrorKind::NotFound)?, key)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(key_path().ok_or(std::io::ErrorKind::NotFound)?)?.write_all(key.as_bytes())
 }
 
-#[cfg(windows)]
 fn delete_key() -> std::io::Result<()> {
     match std::fs::remove_file(key_path().ok_or(std::io::ErrorKind::NotFound)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
