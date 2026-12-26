@@ -11,7 +11,9 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub use crate::colors::*;
+pub use crate::colors::{
+    BACKGROUND, BRAND, CARD, CARD_HOVER, DANGER, DISABLED, ERROR, MUTED, PRIMARY, RING, TEXT, THUMBNAIL, WHITE,
+};
 
 const PRIMARY_HOVER: u32 = 0x615fff;
 const DANGER_HOVER: u32 = 0xfb2c36;

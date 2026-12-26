@@ -19,7 +19,7 @@ pub struct Picture {
 
 #[derive(Clone, Default)]
 pub struct Shared {
-    picture: Arc<Mutex<Picture>>,
+    pub picture: Arc<Mutex<Picture>>,
     pub closed: Arc<AtomicBool>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub gap: Duration,
