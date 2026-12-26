@@ -50,7 +50,7 @@ jobs:
             runner: ubuntu-24.04
             file: botchini-desktop.AppImage
           - system: macos
-            runner: macos-latest
+            runner: macos-15-intel
             file: botchini-desktop-macos.zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45

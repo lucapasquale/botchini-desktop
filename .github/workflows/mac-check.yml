@@ -1,7 +1,6 @@
 name: Mac check
 on:
-  push:
-    branches: [claude/project-thread-2ie245]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
