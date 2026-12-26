@@ -8,7 +8,7 @@ permissions:
 jobs:
   check:
     runs-on: macos-15-intel
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -22,11 +22,18 @@ jobs:
       - run: |
           SwitchAudioSource -c || true
           mkdir /tmp/t && cp .github/check/whip.js /tmp/t && cd /tmp/t && npm init -y >/dev/null && npm i playwright >/dev/null && npx playwright install chromium | tail -1
+      - run: brew install nasm; cargo build --release --locked
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       - name: Check
         run: |
           set +ex
           cd /tmp/t
           ditto -x -k "$GITHUB_WORKSPACE/app/botchini-desktop-macos.zip" /Applications
+          cp "$GITHUB_WORKSPACE/target/release/botchini-desktop" "/Applications/Botchini Desktop.app/Contents/MacOS/botchini-desktop"
+          codesign --force --sign - --identifier codes.luca.botchini-desktop --requirements '=designated => identifier "codes.luca.botchini-desktop"' "/Applications/Botchini Desktop.app"
           bin="/Applications/Botchini Desktop.app/Contents/MacOS/botchini-desktop"
           run() { perl -e 'alarm shift; exec @ARGV' "$@"; }
           show() { [ -f "$1" ] && sips -Z 900 -s format jpeg -s formatOptions 45 "$1" --out /tmp/s.jpg >/dev/null && echo "PIC $1 $(base64 -i /tmp/s.jpg | tr -d '\n')"; }
@@ -38,59 +45,11 @@ jobs:
           printf 'hello from a window' > /tmp/t/note.txt; run 20 open -a TextEdit /tmp/t/note.txt; sleep 4
           echo '<title>tonepage</title><audio src=g.wav autoplay loop controls></audio>' > page.html
           (afplay g.wav; echo "afplay $?") & sleep 1; pgrep -l afplay
-          cat > cap.swift <<'S'
-          import ScreenCaptureKit
-          import AVFoundation
-          class O: NSObject, SCStreamOutput {
-            var n = 0, peak: Float = 0, st: [Int: OSStatus] = [:], bufs: UInt32 = 0
-            func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of t: SCStreamOutputType) {
-              guard t == .audio else { return }
-              n += 1
-              for size in [24, 40, 136] {
-                let m = UnsafeMutableRawPointer.allocate(byteCount: 136, alignment: 16); defer { m.deallocate() }
-                let l = m.bindMemory(to: AudioBufferList.self, capacity: 1)
-                var k: CMBlockBuffer?
-                st[size] = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(b, bufferListSizeNeededOut: nil, bufferListOut: l, bufferListSize: size, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 1, blockBufferOut: &k)
-                if size == 136 { bufs = l.pointee.mNumberBuffers }
-              }
-              try? b.withAudioBufferList { l, _ in for x in l { for v in UnsafeBufferPointer<Float>(start: x.mData!.assumingMemoryBound(to: Float.self), count: Int(x.mDataByteSize) / 4) { peak = max(peak, abs(v)) } } }
-            }
-          }
-          let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-          func go(_ name: String, _ f: SCContentFilter, _ set: (SCStreamConfiguration) -> Void) async {
-            let g = SCStreamConfiguration(); g.capturesAudio = true; g.sampleRate = 48000; g.channelCount = 2; set(g)
-            let o = O(), s = SCStream(filter: f, configuration: g, delegate: nil)
-            do {
-              try s.addStreamOutput(o, type: .audio, sampleHandlerQueue: DispatchQueue(label: "a"))
-              try await s.startCapture(); try await Task.sleep(nanoseconds: 3_000_000_000); try await s.stopCapture()
-            } catch { print(name, error) }
-            print("VARIANT", name, o.n, o.peak, "status", o.st.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }, "buffers", o.bufs)
-          }
-          let d = SCContentFilter(display: c.displays[0], excludingApplications: [], exceptingWindows: [])
-          await go("base", d) { _ in }
-          await go("size2", d) { $0.width = 2; $0.height = 2 }
-          await go("interval", d) { $0.minimumFrameInterval = CMTime(value: 1, timescale: 1) }
-          await go("notself", d) { $0.excludesCurrentProcessAudio = true }
-          await go("all", d) { $0.width = 2; $0.height = 2; $0.minimumFrameInterval = CMTime(value: 1, timescale: 1); $0.excludesCurrentProcessAudio = true; $0.pixelFormat = kCVPixelFormatType_32BGRA; $0.scalesToFit = true; $0.colorSpaceName = CGColorSpace.sRGB }
-          S
-          echo "== swiftc"; cp cap.swift main.swift; run 120 swiftc -o cap main.swift 2>&1 | grep error; echo "== cap"; run 40 ./cap; echo "== list"
           run 20 "$bin" --list-windows
           screencapture -x desk.png; show desk.png
-          for args in "--screen"; do
+          for args in "--screen" "--window note.txt"; do
             (node whip.js 20 > whip.log 2>&1 &) ; sleep 5
             run 25 "$bin" $args --whip-url http://127.0.0.1:4999/api/whip --stream-key k --telemetry-url off --duration-secs 10 | grep -v STUN
             sleep 8; grep -E "OFFER|state" whip.log | cut -c1-300 | tail -3; show recv.png; rm -f recv.png
           done
-          data="$HOME/Library/Application Support/Botchini Desktop"
-          rm -rf "$data"; mkdir -p "$data" srv
-          open "/Applications/Botchini Desktop.app" --args --update-url off; sleep 6; screencapture -x login.png; show login.png; pkill -f botchini-desktop; sleep 1
-          printf k > "$data/stream-key.txt"
-          cp "$GITHUB_WORKSPACE/app/botchini-desktop-macos.zip" srv
-          echo "{\"tag_name\":\"v0.8.0\",\"assets\":[{\"name\":\"botchini-desktop-macos.zip\",\"digest\":\"sha256:$(shasum -a 256 srv/*.zip | cut -d' ' -f1)\",\"browser_download_url\":\"http://127.0.0.1:4998/botchini-desktop-macos.zip\"}]}" > srv/latest.json
-          (node -e "require('http').createServer((q,r)=>{console.log(q.url);require('fs').createReadStream('srv'+q.url).pipe(r)}).listen(4998)" > srv.log 2>&1 &); sleep 2; curl -s -m 20 -w '%{time_total}\n' http://127.0.0.1:4998/latest.json; cat srv.log
-          ls -lid "/Applications/Botchini Desktop.app"
-          open "/Applications/Botchini Desktop.app" --args --telemetry-url off --update-url http://127.0.0.1:4998/latest.json; sleep 40; cat srv.log; screencapture -x main.png; show main.png
-          ls -lid "/Applications/Botchini Desktop.app"; ls -a /Applications | grep -i botchini
-          codesign --verify --strict "/Applications/Botchini Desktop.app" && echo signed
-          cat "$data/"*.log
           true

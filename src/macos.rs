@@ -474,12 +474,16 @@ fn listen(
         settings.setSampleRate(SAMPLE_RATE as isize);
         settings.setChannelCount(2);
     }
-    let (pcm, failed) = (pcm.clone(), failed.clone());
+    let (pcm, failed, unread) = (pcm.clone(), failed.clone(), failed.clone());
     Running::start(
         filter,
         &settings,
         SCStreamOutputType::Audio,
-        Box::new(move |sample| append(sample, &mut pcm.lock().unwrap())),
+        Box::new(move |sample| {
+            if let Err(e) = append(sample, &mut pcm.lock().unwrap()) {
+                *unread.lock().unwrap() = Some(e.to_string());
+            }
+        }),
         Box::new(move |e| *failed.lock().unwrap() = Some(e)),
     )
 }
@@ -490,24 +494,39 @@ struct Buffers {
     buffers: [AudioBuffer; MAX_BUFFERS],
 }
 
-fn append(sample: &CMSampleBuffer, pcm: &mut Vec<i16>) {
+fn append(sample: &CMSampleBuffer, pcm: &mut Vec<i16>) -> Result<(), BoxErr> {
     let empty = AudioBuffer { mNumberChannels: 0, mDataByteSize: 0, mData: std::ptr::null_mut() };
     let mut list = Buffers { count: 0, buffers: [empty; MAX_BUFFERS] };
     let mut block = std::ptr::null_mut();
+    let mut size = 0;
+    unsafe {
+        sample.audio_buffer_list_with_retained_block_buffer(
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+            None,
+            None,
+            ALIGN_16,
+            std::ptr::null_mut(),
+        );
+    }
+    if size > size_of::<Buffers>() {
+        return Err(format!("could not read the sound: {size} bytes of buffers").into());
+    }
     let status = unsafe {
         sample.audio_buffer_list_with_retained_block_buffer(
             std::ptr::null_mut(),
             (&raw mut list).cast::<AudioBufferList>(),
-            size_of::<Buffers>(),
+            size,
             None,
             None,
             ALIGN_16,
             &mut block,
         )
     };
-    let Some(_block) = NonNull::new(block).map(|block| unsafe { CFRetained::from_raw(block) }) else { return };
-    if status != 0 {
-        return;
+    let block = NonNull::new(block).map(|block| unsafe { CFRetained::from_raw(block) });
+    if status != 0 || block.is_none() {
+        return Err(format!("could not read the sound: {status}").into());
     }
     let samples: Vec<&[f32]> = list.buffers[..(list.count as usize).min(MAX_BUFFERS)]
         .iter()
@@ -523,4 +542,5 @@ fn append(sample: &CMSampleBuffer, pcm: &mut Vec<i16>) {
         [left, right, ..] => pcm.extend(left.iter().zip(right).flat_map(|(&l, &r)| [to_i16(l), to_i16(r)])),
         [] => {}
     }
+    Ok(())
 }
