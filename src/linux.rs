@@ -28,6 +28,7 @@ use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Recta
 
 use crate::audio::{AudioEncoder, CHANNELS, SAMPLE_RATE};
 use crate::frames::{Frames, Shared};
+use crate::session::CANCELED;
 use crate::video::VideoSource;
 use crate::BoxErr;
 
@@ -118,7 +119,7 @@ async fn wait_for(done: impl Fn() -> bool) -> Result<(), BoxErr> {
     while !done() {
         async_io::Timer::after(Duration::from_millis(100)).await;
     }
-    Err("canceled".into())
+    Err(CANCELED.into())
 }
 
 async fn hold_portal(opened: &mpsc::Sender<Result<Portal, BoxErr>>) -> Result<(), BoxErr> {
@@ -563,10 +564,14 @@ pub fn record(
                 links.insert(link, core.create_object("link-factory", &props)?);
             }
         }
-        if stream.state() != StreamState::Connecting
-            && let Some(started) = started.take()
-        {
-            started();
+        match stream.state() {
+            StreamState::Error(e) => return Err(format!("PipeWire: {e}").into()),
+            StreamState::Paused | StreamState::Streaming => {
+                if let Some(started) = started.take() {
+                    started();
+                }
+            }
+            _ => {}
         }
         if !encoder.push(&std::mem::take(&mut *pcm.borrow_mut()), epoch.elapsed())? {
             break;

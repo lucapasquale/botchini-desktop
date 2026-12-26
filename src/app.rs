@@ -40,6 +40,7 @@ enum Event {
     UserName { key: String, name: String },
     Ended(Result<&'static str, String>),
     Updated(Update),
+    UpdateBlocked(String),
 }
 
 #[derive(Clone)]
@@ -231,6 +232,8 @@ impl App {
                 Event::UserName { .. } => {}
                 Event::Ended(result) => self.ended(result),
                 Event::Updated(update) => self.update = Some(update),
+                Event::UpdateBlocked(reason) if self.running.is_none() => self.set_error(reason),
+                Event::UpdateBlocked(_) => {}
             }
         }
     }
@@ -262,6 +265,7 @@ impl App {
         self.picker.refresh();
         match result {
             Ok(reason) => self.set_status(format!("Stream ended: {reason}.")),
+            Err(e) if e == session::CANCELED => self.set_status("Stream ended: stopped."),
             Err(e) => {
                 crate::log_error!("stream failed: {e}");
                 if e == KEY_REFUSED {
@@ -444,7 +448,12 @@ fn watch_updates(url: String, events: Events) {
                 return events.send(Event::Updated(update));
             }
             Ok(None) => {}
-            Err(e) => crate::log_warn!("could not update: {e}"),
+            Err(e) => {
+                crate::log_warn!("could not update: {e}");
+                if e.is::<update::Blocked>() {
+                    events.send(Event::UpdateBlocked(format!("Could not update: {e}.")));
+                }
+            }
         }
         std::thread::sleep(update::CHECK_INTERVAL);
     });

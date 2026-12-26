@@ -20,7 +20,7 @@ const PREVIEW: (usize, usize) = (464, 261);
 
 enum Found {
     List(Result<Vec<Share>, String>),
-    Preview(u32, ColorImage),
+    Preview((Kind, u32), ColorImage),
 }
 
 struct Item {
@@ -64,7 +64,7 @@ impl Picker {
             for share in previewed {
                 let Some(preview) = platform::preview(&share, PREVIEW.0, PREVIEW.1) else { continue };
                 let image = ColorImage::from_rgba_unmultiplied([preview.width, preview.height], &preview.rgba);
-                if tx.send(Found::Preview(share.id, image)).is_err() {
+                if tx.send(Found::Preview((share.kind, share.id), image)).is_err() {
                     return;
                 }
                 context.request_repaint();
@@ -86,9 +86,9 @@ impl Picker {
                     self.items.clear();
                     self.error = Some(e);
                 }
-                Found::Preview(id, image) => {
-                    let texture = self.context.load_texture(format!("preview-{id}"), image, TextureOptions::LINEAR);
-                    if let Some(item) = self.items.iter_mut().find(|item| item.share.id == id) {
+                Found::Preview(key, image) => {
+                    let texture = self.context.load_texture(format!("preview-{key:?}"), image, TextureOptions::LINEAR);
+                    if let Some(item) = self.items.iter_mut().find(|item| (item.share.kind, item.share.id) == key) {
                         item.preview = Some(texture);
                     }
                 }

@@ -29,7 +29,7 @@ pub struct Update {
 impl Update {
     #[cfg(target_os = "macos")]
     pub fn restart(&self) -> std::io::Result<()> {
-        Command::new("open").arg("-n").env(RESTARTED, &self.version).arg(&self.exe).spawn().map(drop)
+        Command::new("open").arg("-n").arg(&self.exe).arg("--args").args(std::env::args_os().skip(1)).spawn().map(drop)
     }
 
     #[cfg(target_os = "linux")]
@@ -54,6 +54,20 @@ pub fn should_announce() -> bool {
     std::env::var(ANNOUNCE).is_ok_and(|version| version == env!("CARGO_PKG_VERSION"))
 }
 
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct Blocked(String);
+
+#[cfg(not(windows))]
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(not(windows))]
+impl std::error::Error for Blocked {}
+
 #[derive(Debug, PartialEq)]
 struct Release {
     version: String,
@@ -75,7 +89,16 @@ pub fn install_latest(release_url: &str) -> Result<Option<Update>, BoxErr> {
     if sha256(&new) != release.sha256 {
         return Err("the download doesn't match the release's SHA-256".into());
     }
+    #[cfg(windows)]
     replace(&exe, &new)?;
+    #[cfg(not(windows))]
+    replace(&exe, &new).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            Blocked(format!("move the app to a folder you can change, now in {}", exe.parent().unwrap_or(&exe).display()))
+                .into()
+        }
+        _ => BoxErr::from(e),
+    })?;
     Ok(Some(Update { version: release.version, exe }))
 }
 
@@ -94,7 +117,7 @@ fn installed() -> Result<Option<PathBuf>, BoxErr> {
     let exe = std::env::current_exe()?;
     let bundle = exe.ancestors().find(|path| path.extension().is_some_and(|extension| extension == "app"));
     if bundle.is_some_and(|bundle| bundle.to_string_lossy().contains("/AppTranslocation/")) {
-        return Err("move Botchini Desktop to the Applications folder to get updates".into());
+        return Err(Blocked("move Botchini Desktop to the Applications folder".into()).into());
     }
     Ok(bundle.map(PathBuf::from))
 }

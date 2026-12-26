@@ -28,6 +28,7 @@ use objc2_screen_capture_kit::{
 use crate::audio::{AudioEncoder, SAMPLE_RATE};
 use crate::frames::{Frames, Shared};
 use crate::image::fit;
+use crate::session::CANCELED;
 use crate::video::VideoSource;
 use crate::BoxErr;
 
@@ -349,10 +350,13 @@ pub fn capture(
     share: &Share,
     limit: (usize, usize),
     fps: u32,
-    _cancel: &Arc<AtomicBool>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Box<dyn VideoSource>, BoxErr> {
     autoreleasepool(|_| {
         let content = content()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELED.into());
+        }
         let filter = filter(share, &content, &own_app(&content))?;
         let settings = picture_settings(fit(share.size.0.max(1), share.size.1.max(1), limit.0, limit.1));
         unsafe {
@@ -372,6 +376,9 @@ pub fn capture(
                 closed.store(true, Ordering::Relaxed);
             }),
         )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELED.into());
+        }
         let done = Arc::new(AtomicBool::new(false));
         if share.kind == Kind::Window {
             let (id, done, closed) = (share.id, done.clone(), shared.closed.clone());

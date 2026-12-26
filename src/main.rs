@@ -224,7 +224,7 @@ fn run(args: Args) -> Result<(), BoxErr> {
         (Some(title), _) => Source::Share(
             platform::list()?
                 .into_iter()
-                .find(|share| share.name.contains(title.as_str()))
+                .find(|share| share.kind == platform::Kind::Window && share.name.contains(title.as_str()))
                 .ok_or_else(|| format!("no window title contains '{title}'"))?,
         ),
         #[cfg(target_os = "macos")]
@@ -321,12 +321,12 @@ pub fn data_file(name: &str) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 pub fn data_file(name: &str) -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
     let folder = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Botchini Desktop")
+        home()?.join("Library/Application Support/Botchini Desktop")
     } else {
         let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
-        config.unwrap_or_else(|| home.join(".config")).join("botchini-desktop")
+        config.or_else(|| Some(home()?.join(".config")))?.join("botchini-desktop")
     };
     std::fs::create_dir_all(&folder).ok()?;
     Some(folder.join(name))

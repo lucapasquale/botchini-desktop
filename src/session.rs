@@ -20,6 +20,8 @@ use crate::video::{self, VideoConfig, VideoSource};
 use crate::window::Target;
 use crate::{telemetry, BoxErr};
 
+#[cfg(not(windows))]
+pub const CANCELED: &str = "canceled";
 #[cfg(windows)]
 const DISCORD_CHECK: Duration = Duration::from_secs(1);
 
