@@ -134,7 +134,7 @@ impl App {
         let (sender, received) = mpsc::channel();
         let events = Events { sender, context: context.clone() };
         watch_updates(options.update_url, events.clone());
-        let app = Self {
+        let mut app = Self {
             key: options.key.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()),
             whip_url: options.whip_url,
             quality: options.quality,
@@ -148,6 +148,9 @@ impl App {
             running: None,
             update: None,
         };
+        if app.key.is_some() {
+            app.picker.refresh();
+        }
         app.fetch_user_name();
         app
     }
@@ -247,6 +250,7 @@ impl App {
                 }
                 crate::telemetry::set_key(Some(&login.stream_key));
                 self.key = Some(login.stream_key);
+                self.picker.refresh();
                 self.set_status(format!("Logged in as {} on {}.", login.user, login.server));
                 self.user = login.user;
                 self.events.context.send_viewport_cmd(egui::ViewportCommand::Focus);

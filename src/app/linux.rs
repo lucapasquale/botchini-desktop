@@ -18,9 +18,7 @@ pub struct Picker {
 
 impl Picker {
     pub fn new(context: &Context) -> Self {
-        let mut picker = Self { context: context.clone(), sound: Sound::AllButDiscord, players: vec![], listed: None };
-        picker.refresh();
-        picker
+        Self { context: context.clone(), sound: Sound::AllButDiscord, players: vec![], listed: None }
     }
 
     pub fn refresh(&mut self) {

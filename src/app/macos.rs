@@ -39,16 +39,14 @@ pub struct Picker {
 
 impl Picker {
     pub fn new(context: &Context) -> Self {
-        let mut picker = Self {
+        Self {
             context: context.clone(),
             tab: Kind::Window,
             items: vec![],
             selected: None,
             error: None,
             found: None,
-        };
-        picker.refresh();
-        picker
+        }
     }
 
     pub fn refresh(&mut self) {
