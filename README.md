@@ -73,7 +73,8 @@ resolution.
 
 ## Linux
 
-- x86-64, PipeWire, and a desktop with a ScreenCast portal: GNOME, KDE Plasma, Hyprland, Sway.
+- x86-64 with glibc 2.39 or newer: Ubuntu 24.04, Debian 13, Fedora 40.
+- PipeWire, and a desktop with a ScreenCast portal: GNOME, KDE Plasma, Hyprland, Sway.
 - Run `chmod +x botchini-desktop.AppImage` once.
 - The desktop asks which window or screen to share, so the app has no previews and can't tell
   which app it is. Pick the sound in the app: every app except Discord, one app, or none.

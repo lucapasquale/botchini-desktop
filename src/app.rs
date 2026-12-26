@@ -347,7 +347,7 @@ impl App {
         self.quality_choices(ui, idle);
         ui.add_space(12.0);
         let (label, fill) = if idle { ("Start streaming", PRIMARY) } else { ("Stop streaming", DANGER) };
-        if ui.add(button(label, fill).min_size(Vec2::new(ui.available_width(), 42.0))).clicked() {
+        if ui.add_sized([ui.available_width(), 42.0], button(label, fill)).clicked() {
             if idle { self.start() } else { self.stop() }
         }
         ui.add_space(8.0);
