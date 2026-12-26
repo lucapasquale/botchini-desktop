@@ -1,4 +1,4 @@
-//! Window listing and capture (Windows.Graphics.Capture).
+//! Window listing, window and screen capture (Windows.Graphics.Capture).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,8 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
+use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
-    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, GraphicsCaptureItemType,
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 use windows_capture::window::Window;
@@ -32,7 +33,7 @@ use windows_capture::window::Window;
 use crate::image::{draw_bgra, fit, I420};
 use crate::screen::ScreenCapture;
 use crate::video::VideoSource;
-use crate::window::WindowInfo;
+use crate::window::{Target, WindowInfo};
 use crate::BoxErr;
 
 /// Copying a frame off the GPU is expensive, so the extra ones of a high refresh rate
@@ -189,56 +190,65 @@ impl Shared {
 }
 
 enum Control {
-    Window(Option<CaptureControl<Handler, BoxErr>>),
-    Screen { capture: ScreenCapture, window: WindowInfo, fps: u32 },
+    Graphics(Option<CaptureControl<Handler, BoxErr>>),
+    Screen { capture: ScreenCapture, target: Target, fps: u32 },
 }
 
 pub fn can_hide_border() -> bool {
     GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false)
 }
 
-pub struct WindowCapture {
+pub struct Capture {
     shared: Shared,
     control: Control,
     picture: Picture,
     size: Size,
 }
 
-impl WindowCapture {
-    pub fn start(window: &WindowInfo, size: Size, fps: u32) -> Result<Self, BoxErr> {
-        // Hiding the yellow border needs Windows 11, and asking for it before that is an error
-        let border =
-            if can_hide_border() { DrawBorderSettings::WithoutBorder } else { DrawBorderSettings::Default };
+impl Capture {
+    pub fn start(target: &Target, size: Size, fps: u32) -> Result<Self, BoxErr> {
         let shared = Shared { gap: frame_gap(fps), ..Default::default() };
-        let settings = Settings::new(
-            Window::from_raw_hwnd(window.hwnd as *mut _),
-            CursorCaptureSettings::Default,
-            border,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            shared.clone(),
-        );
-        let control = Handler::start_free_threaded(settings)
-            .map_err(|e| format!("could not capture the window: {e}"))?;
-        Ok(Self { shared, control: Control::Window(Some(control)), picture: Picture::default(), size })
+        let control = match target {
+            Target::Window(window) => begin(Window::from_raw_hwnd(window.hwnd as *mut _), &shared),
+            Target::Screen(screen) => begin(Monitor::from_raw_hmonitor(screen.monitor as *mut _), &shared),
+        };
+        let control = control.map_err(|e| format!("could not capture {}: {e}", target.title()))?;
+        Ok(Self { shared, control: Control::Graphics(Some(control)), picture: Picture::default(), size })
     }
 
-    pub fn start_on_screen(window: &WindowInfo, size: Size, fps: u32, covered: Arc<AtomicBool>) -> Self {
+    pub fn start_on_screen(target: &Target, size: Size, fps: u32, covered: Arc<AtomicBool>) -> Self {
         let shared = Shared { gap: frame_gap(fps), ..Default::default() };
-        let capture = ScreenCapture::start(window, shared.clone(), covered);
-        let control = Control::Screen { capture, window: window.clone(), fps };
+        let capture = ScreenCapture::start(target, shared.clone(), covered);
+        let control = Control::Screen { capture, target: target.clone(), fps };
         Self { shared, control, picture: Picture::default(), size }
     }
 }
 
-impl VideoSource for WindowCapture {
+fn begin<T>(item: T, shared: &Shared) -> Result<CaptureControl<Handler, BoxErr>, BoxErr>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+{
+    // Hiding the yellow border needs Windows 11, and asking for it before that is an error
+    let border = if can_hide_border() { DrawBorderSettings::WithoutBorder } else { DrawBorderSettings::Default };
+    let settings = Settings::new(
+        item,
+        CursorCaptureSettings::Default,
+        border,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        shared.clone(),
+    );
+    Ok(Handler::start_free_threaded(settings).map_err(|e| e.to_string())?)
+}
+
+impl VideoSource for Capture {
     fn update(&mut self, image: &mut Option<I420>, _elapsed: Duration) -> bool {
-        if let Control::Screen { capture, window, fps } = &self.control
+        if let Control::Screen { capture, target, fps } = &self.control
             && capture.gave_up()
         {
-            match Self::start(window, self.size, *fps) {
+            match Self::start(target, self.size, *fps) {
                 Ok(capture) => *self = capture,
                 Err(e) => {
                     crate::log_warn!("{e}");
@@ -247,7 +257,7 @@ impl VideoSource for WindowCapture {
             }
         }
         let finished = match &self.control {
-            Control::Window(control) => control.as_ref().is_none_or(|c| c.is_finished()),
+            Control::Graphics(control) => control.as_ref().is_none_or(|c| c.is_finished()),
             Control::Screen { capture, .. } => capture.is_finished(),
         };
         if finished || self.shared.closed.load(Ordering::Relaxed) {
@@ -275,9 +285,9 @@ impl VideoSource for WindowCapture {
     }
 }
 
-impl Drop for WindowCapture {
+impl Drop for Capture {
     fn drop(&mut self) {
-        if let Control::Window(control) = &mut self.control
+        if let Control::Graphics(control) = &mut self.control
             && let Some(Err(e)) = control.take().map(|c| c.stop())
         {
             crate::log_warn!("stopping the capture: {e}");

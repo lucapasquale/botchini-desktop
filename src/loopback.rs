@@ -1,6 +1,6 @@
-//! Audio of a single app (WASAPI process loopback, Windows 10 2004 or newer).
+//! Audio of a single app, or of all but one (WASAPI process loopback, Windows 10 2004 or newer).
 //!
-//! Only the chosen process and its children are captured. There is no fallback to the
+//! The chosen process is captured or left out with its children. There is no fallback to the
 //! system mix, which would send the user's Discord call back to the people in it.
 
 use std::mem::ManuallyDrop;
@@ -16,6 +16,7 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::StructuredStorage::{
@@ -27,6 +28,12 @@ use windows::Win32::System::Variant::VT_BLOB;
 
 use crate::audio::{AudioEncoder, CHANNELS, SAMPLE_RATE};
 use crate::BoxErr;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Apps {
+    Only(u32),
+    Except(u32),
+}
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct Activated(mpsc::Sender<()>);
@@ -43,7 +50,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 
 /// Captures and encodes until `stop` says so. Calls `started` once the audio is flowing.
 pub fn run(
-    pid: u32,
+    apps: Apps,
     epoch: Instant,
     stop: impl Fn() -> bool,
     encoder: &mut AudioEncoder,
@@ -51,21 +58,21 @@ pub fn run(
 ) -> Result<(), BoxErr> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = capture(pid, epoch, stop, encoder, started);
+        let result = capture(apps, epoch, stop, encoder, started);
         CoUninitialize();
         result
     }
 }
 
 unsafe fn capture(
-    pid: u32,
+    apps: Apps,
     epoch: Instant,
     stop: impl Fn() -> bool,
     encoder: &mut AudioEncoder,
     started: impl FnOnce(),
 ) -> Result<(), BoxErr> {
     unsafe {
-        let client = activate(pid)?;
+        let client = activate(apps)?;
         // The virtual loopback device has no format of its own: it converts to this one
         let block = (CHANNELS * 2) as u16;
         let format = WAVEFORMATEX {
@@ -115,13 +122,17 @@ unsafe fn capture(
     }
 }
 
-unsafe fn activate(pid: u32) -> Result<IAudioClient, BoxErr> {
+unsafe fn activate(apps: Apps) -> Result<IAudioClient, BoxErr> {
+    let (pid, mode) = match apps {
+        Apps::Only(pid) => (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
+        Apps::Except(pid) => (pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
+    };
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: mode,
             },
         },
     };

@@ -2,7 +2,7 @@
 name = "botchini-desktop"
 version = "0.6.0"
 edition = "2024"
-description = "Native Windows publisher for Botchini screens: captures one window (video + that app's audio) and publishes it over WHIP. Portable single .exe, no installer."
+description = "Native Windows publisher for Botchini screens: captures one window (video + that app's audio) or a whole screen and publishes it over WHIP. Portable single .exe, no installer."
 license = "MIT"
 rust-version = "1.89"
 
@@ -53,6 +53,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Registry",

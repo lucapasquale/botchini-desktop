@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, E_ACCESSDENIED, HWND, RECT};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{COLORREF, E_ACCESSDENIED, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -13,7 +14,7 @@ use windows_capture::monitor::Monitor;
 
 use crate::capture::{window_pid, Shared};
 use crate::image::{draw_cursor, CursorImage};
-use crate::window::WindowInfo;
+use crate::window::{ScreenInfo, Target};
 use crate::BoxErr;
 
 const COVERED_POLL: Duration = Duration::from_millis(50);
@@ -30,12 +31,12 @@ pub struct ScreenCapture {
 }
 
 impl ScreenCapture {
-    pub fn start(window: &WindowInfo, shared: Shared, covered: Arc<AtomicBool>) -> Self {
+    pub fn start(target: &Target, shared: Shared, covered: Arc<AtomicBool>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let gave_up = Arc::new(AtomicBool::new(false));
-        let (hwnd, stopped, failed) = (window.hwnd, stop.clone(), gave_up.clone());
+        let (target, stopped, failed) = (target.clone(), stop.clone(), gave_up.clone());
         let thread = std::thread::spawn(move || {
-            if let Err(e) = run(HWND(hwnd as *mut _), &shared, &covered, &stopped) {
+            if let Err(e) = run(View::of(&target), &shared, &covered, &stopped) {
                 crate::log_warn!("could not capture the screen: {e}");
                 failed.store(true, Ordering::Relaxed);
             }
@@ -61,17 +62,144 @@ impl Drop for ScreenCapture {
     }
 }
 
-pub fn check(window: &WindowInfo) -> Result<(), BoxErr> {
-    let hwnd = window.hwnd;
+pub fn check(target: &Target) -> Result<(), BoxErr> {
+    let target = target.clone();
     std::thread::spawn(move || {
         use_real_pixels();
-        Screen::open(monitor_of(HWND(hwnd as *mut _))).map(drop)
+        Screen::open(View::of(&target).monitor()).map(drop)
     })
     .join()
     .unwrap_or_else(|_| Err("the screen capture crashed".into()))
 }
 
-fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) -> Result<(), BoxErr> {
+pub fn list_screens() -> Vec<ScreenInfo> {
+    std::thread::spawn(|| {
+        use_real_pixels();
+        let mut monitors: Vec<HMONITOR> = Vec::new();
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&raw mut monitors as isize)) };
+        let mut screens: Vec<_> = monitors.into_iter().filter_map(|m| Some((m, area_of(m)?))).collect();
+        screens.sort_by_key(|(_, area)| (area.left, area.top));
+        screens
+            .into_iter()
+            .enumerate()
+            .map(|(i, (monitor, area))| ScreenInfo {
+                monitor: monitor.0 as isize,
+                name: format!("Screen {}", i + 1),
+                width: area.right - area.left,
+                height: area.bottom - area.top,
+            })
+            .collect()
+    })
+    .join()
+    .unwrap_or_default()
+}
+
+unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+    unsafe { (*(out.0 as *mut Vec<HMONITOR>)).push(monitor) };
+    true.into()
+}
+
+pub struct Snapshot {
+    bitmap: isize,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Snapshot {
+    pub fn take(screen: &ScreenInfo, max_width: i32, max_height: i32) -> Option<Self> {
+        let monitor = screen.monitor;
+        std::thread::spawn(move || {
+            use_real_pixels();
+            let area = area_of(HMONITOR(monitor as *mut _))?;
+            let (from_width, from_height) = (area.right - area.left, area.bottom - area.top);
+            let scale = (max_width as f32 / from_width as f32).min(max_height as f32 / from_height as f32);
+            let width = ((from_width as f32 * scale) as i32).max(1);
+            let height = ((from_height as f32 * scale) as i32).max(1);
+            unsafe {
+                let desktop = GetDC(None);
+                let bitmap = CreateCompatibleBitmap(desktop, width, height);
+                let memory = CreateCompatibleDC(Some(desktop));
+                let previous = SelectObject(memory, bitmap.into());
+                SetStretchBltMode(memory, HALFTONE);
+                let copied = StretchBlt(
+                    memory, 0, 0, width, height, Some(desktop), area.left, area.top, from_width, from_height, SRCCOPY,
+                );
+                SelectObject(memory, previous);
+                let _ = DeleteDC(memory);
+                ReleaseDC(None, desktop);
+                let snapshot = Self { bitmap: bitmap.0 as isize, width, height };
+                copied.as_bool().then_some(snapshot)
+            }
+        })
+        .join()
+        .ok()?
+    }
+
+    pub fn draw(&self, dc: HDC, to: &RECT, from: &RECT, opacity: u8) {
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: opacity, ..Default::default() };
+        unsafe {
+            let memory = CreateCompatibleDC(Some(dc));
+            let previous = SelectObject(memory, HGDIOBJ(self.bitmap as *mut _));
+            let _ = AlphaBlend(
+                dc, to.left, to.top, to.right - to.left, to.bottom - to.top,
+                memory, from.left, from.top, from.right - from.left, from.bottom - from.top, blend,
+            );
+            SelectObject(memory, previous);
+            let _ = DeleteDC(memory);
+        }
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = unsafe { DeleteObject(HGDIOBJ(self.bitmap as *mut _)) };
+    }
+}
+
+#[derive(Clone, Copy)]
+enum View {
+    Window(HWND),
+    Monitor(HMONITOR),
+}
+
+impl View {
+    fn of(target: &Target) -> Self {
+        match target {
+            Target::Window(window) => Self::Window(HWND(window.hwnd as *mut _)),
+            Target::Screen(screen) => Self::Monitor(HMONITOR(screen.monitor as *mut _)),
+        }
+    }
+
+    fn monitor(self) -> HMONITOR {
+        match self {
+            Self::Window(window) => monitor_of(window),
+            Self::Monitor(monitor) => monitor,
+        }
+    }
+
+    fn exists(self) -> bool {
+        match self {
+            Self::Window(window) => unsafe { IsWindow(Some(window)) }.as_bool(),
+            Self::Monitor(monitor) => area_of(monitor).is_some(),
+        }
+    }
+
+    fn in_view(self) -> bool {
+        match self {
+            Self::Window(window) => in_view(window),
+            Self::Monitor(_) => true,
+        }
+    }
+
+    fn crop(self, screen: &RECT) -> Option<RECT> {
+        match self {
+            Self::Window(window) => overlap(&bounds(window), screen),
+            Self::Monitor(_) => Some(*screen),
+        }
+    }
+}
+
+fn run(view: View, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) -> Result<(), BoxErr> {
     use_real_pixels();
     let mut screen: Option<Screen> = None;
     let mut cursor = Cursor::default();
@@ -80,11 +208,11 @@ fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) -
     let mut failing_since: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
-        if !unsafe { IsWindow(Some(window)) }.as_bool() {
+        if !view.exists() {
             shared.closed.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        if !in_view(window) {
+        if !view.in_view() {
             covered.store(true, Ordering::Relaxed);
             screen = None;
             failing_since = None;
@@ -96,7 +224,7 @@ fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) -
         }
         covered.store(false, Ordering::Relaxed);
 
-        let monitor = monitor_of(window);
+        let monitor = view.monitor();
         if screen.as_ref().is_some_and(|screen| screen.monitor != monitor) {
             screen = None;
         }
@@ -116,7 +244,7 @@ fn run(window: HWND, shared: &Shared, covered: &AtomicBool, stop: &AtomicBool) -
         }
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
         next = Instant::now() + shared.gap;
-        match screen.as_mut().map(|screen| screen.grab(window, shared, &mut cursor)) {
+        match screen.as_mut().map(|screen| screen.grab(view, shared, &mut cursor)) {
             Some(Err(e)) => {
                 if failing_since.get_or_insert_with(Instant::now).elapsed() > GIVE_UP {
                     return Err(e);
@@ -140,6 +268,11 @@ fn use_real_pixels() {
 
 fn monitor_of(window: HWND) -> HMONITOR {
     unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }
+}
+
+fn area_of(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info.rcMonitor)
 }
 
 fn is_cloaked(window: HWND) -> bool {
@@ -215,23 +348,22 @@ struct Screen {
 
 impl Screen {
     fn open(monitor: HMONITOR) -> Result<Self, BoxErr> {
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        unsafe { GetMonitorInfoW(monitor, &mut info) }.ok()?;
+        let area = area_of(monitor).ok_or("the monitor is gone")?;
         let duplication =
             DxgiDuplicationApi::new_options(Monitor::from_raw_hmonitor(monitor.0), &[DxgiDuplicationFormat::Bgra8])?;
         if duplication.duplication_desc().Rotation.0 > NOT_ROTATED {
             return Err("rotated monitors are not supported".into());
         }
-        Ok(Self { monitor, area: info.rcMonitor, duplication, started: false })
+        Ok(Self { monitor, area, duplication, started: false })
     }
 
-    fn grab(&mut self, window: HWND, shared: &Shared, cursor: &mut Cursor) -> Result<(), BoxErr> {
+    fn grab(&mut self, view: View, shared: &Shared, cursor: &mut Cursor) -> Result<(), BoxErr> {
         let mut frame = match self.duplication.acquire_next_frame(FRAME_WAIT_MS) {
             Err(Error::Timeout) => return Ok(()),
             frame => frame?,
         };
         self.started |= frame.frame_info().LastPresentTime != 0;
-        if !self.started || !in_view(window) {
+        if !self.started || !view.in_view() {
             return Ok(());
         }
         let screen = RECT {
@@ -239,7 +371,7 @@ impl Screen {
             bottom: self.area.bottom.min(self.area.top + frame.height() as i32),
             ..self.area
         };
-        let Some(crop) = overlap(&bounds(window), &screen) else { return Ok(()) };
+        let Some(crop) = view.crop(&screen) else { return Ok(()) };
         let mut buffer = frame.buffer_crop(
             (crop.left - screen.left) as u32,
             (crop.top - screen.top) as u32,

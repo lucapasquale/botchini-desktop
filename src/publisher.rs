@@ -33,7 +33,7 @@ pub enum Msg {
     VideoSize(u32, u32),
     OnGpu(bool),
     Datagram(Vec<u8>, SocketAddr),
-    /// The shared window is gone.
+    /// The shared window or screen is gone.
     SourceEnded,
     /// The video can't go on.
     Failed(String),
@@ -428,7 +428,7 @@ impl Publisher {
             match messages.recv_timeout(wait) {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) | Ok(Msg::SourceEnded) => {
-                    return Ok("the window was closed");
+                    return Ok("the window or screen is gone");
                 }
                 Ok(Msg::Failed(e)) => return Err(e.into()),
                 Ok(Msg::OnGpu(on)) => stats.on_gpu.store(on, Ordering::Relaxed),
@@ -517,7 +517,7 @@ fn wait(
         }
         match messages.recv_timeout((until - now).min(Duration::from_millis(100))) {
             Err(RecvTimeoutError::Disconnected) | Ok(Msg::SourceEnded) => {
-                return Some(Ok("the window was closed"));
+                return Some(Ok("the window or screen is gone"));
             }
             Ok(Msg::Failed(e)) => return Some(Err(e.into())),
             _ => {}
