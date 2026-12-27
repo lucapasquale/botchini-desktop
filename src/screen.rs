@@ -12,7 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_capture::dxgi_duplication_api::{DxgiDuplicationApi, DxgiDuplicationFormat, Error};
 use windows_capture::monitor::Monitor;
 
-use crate::capture::{window_pid, Shared};
+use crate::capture::window_pid;
+use crate::frames::Shared;
 use crate::image::{draw_cursor, CursorImage};
 use crate::window::{ScreenInfo, Target};
 use crate::BoxErr;

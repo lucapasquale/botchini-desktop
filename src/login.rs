@@ -51,7 +51,9 @@ pub fn run(
             respond(&mut stream, "404 Not Found", "Not found.");
             continue;
         };
-        let result = exchange(base, &code, &verifier);
+        let result = exchange(base, &code, &verifier).and_then(|login| {
+            if cancel.load(Ordering::Relaxed) { Err("canceled".into()) } else { Ok(login) }
+        });
         match &result {
             Ok(_) => respond(&mut stream, "200 OK", "You're logged in. Go back to Botchini Desktop."),
             Err(_) => respond(&mut stream, "502 Bad Gateway", "The login failed. Try again from Botchini Desktop."),

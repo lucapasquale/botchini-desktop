@@ -1,8 +1,8 @@
 [package]
 name = "botchini-desktop"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-description = "Native Windows publisher for Botchini screens: captures one window (video + that app's audio) or a whole screen and publishes it over WHIP. Portable single .exe, no installer."
+description = "Publisher for Botchini screens on Windows, macOS and Linux: captures one window or a whole screen, with its audio, and publishes it over WHIP."
 license = "MIT"
 rust-version = "1.89"
 
@@ -69,6 +69,27 @@ windows = { version = "0.62", features = [
 windows-core = "0.62"
 # Windows Graphics Capture.
 windows-capture = "2"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+pipewire = "0.10"
+async-io = "2"
+futures-lite = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
 
 [build-dependencies]
 embed-manifest = "1.5"
