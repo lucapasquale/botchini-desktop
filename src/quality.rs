@@ -68,11 +68,12 @@ impl Quality {
     }
 }
 
+/// Default encoder target: 6000 kbps at 1080p, the server's recommended ceiling for a
+/// 1080p60 share, scaled up only for larger canvases (4K) and down for low frame rates.
 pub fn bitrate_kbps(width: usize, height: usize, fps: u32) -> u32 {
     let base = match fps {
         ..=15 => 4500.0,
-        16..=30 => 6000.0,
-        _ => 8000.0,
+        _ => 6000.0,
     };
     let area = (width * height) as f64 / (1920.0 * 1080.0);
     (base * area.powf(0.75)).clamp(1000.0, 16_000.0) as u32
@@ -108,8 +109,8 @@ mod tests {
     #[test]
     fn bitrate_grows_with_the_picture() {
         assert_eq!(bitrate_kbps(1920, 1080, 30), 6000);
-        assert_eq!(bitrate_kbps(1920, 1080, 60), 8000);
-        assert!(bitrate_kbps(1280, 720, 60) < 8000);
+        assert_eq!(bitrate_kbps(1920, 1080, 60), 6000);
+        assert!(bitrate_kbps(1280, 720, 60) < 6000);
         assert_eq!(bitrate_kbps(3840, 2160, 60), 16_000);
         assert_eq!(bitrate_kbps(16, 16, 15), 1000);
     }
